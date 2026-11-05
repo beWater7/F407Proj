@@ -133,8 +133,11 @@ if [ ! -f .config ]; then
   fi
 fi
 
-# Prefer Kconfiglib genconfig for autoconf.h (Makefile uses the same)
-if have genconfig; then
+# Prefer Kconfiglib genconfig for autoconf.h (Makefile uses the same).
+# 用系统 python 执行脚本，避免 PATH 里的虚拟环境抢走 python3。
+if [ -x "$HOME/.local/bin/genconfig" ] && [ -x /usr/bin/python3 ]; then
+  /usr/bin/python3 "$HOME/.local/bin/genconfig" --header-path include/generated/autoconf.h
+elif have genconfig; then
   genconfig --header-path include/generated/autoconf.h
 else
   echo "warn: genconfig missing; pip install --user kconfiglib" >&2

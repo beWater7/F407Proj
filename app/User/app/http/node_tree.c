@@ -331,15 +331,15 @@ int logExport(void *conn, void *args)
     hs = (struct http_state *)conn;
     CUSTOM_ASSERT(NULL == hs, return HTTP_BAD_REQUEST);
 
-    resp = (char *)os_malloc(LOG_BUF_MAX_SIZE + 256);
+    resp = (char *)os_malloc(LOG_TEXT_MAX);
     CUSTOM_ASSERT(!resp, return HTTP_BAD_REQUEST);
-    memset_s(resp, LOG_BUF_MAX_SIZE + 256, 0, LOG_BUF_MAX_SIZE + 256);
+    memset_s(resp, LOG_TEXT_MAX, 0, LOG_TEXT_MAX);
 
     // log_str = (char *)os_malloc(LOG_BUF_MAX_SIZE);
     // CUSTOM_ASSERT(!log_str, return RET_ERR);
     // memset_s(log_str, LOG_BUF_MAX_SIZE, 0, LOG_BUF_MAX_SIZE);
 
-    readLogAll(resp, LOG_BUF_MAX_SIZE);
+    readLogAll(resp, LOG_TEXT_MAX);
     PROTOCOL_DEBUG("log_str:%s\n", resp);
 
     // snprintf(resp, LOG_BUF_MAX_SIZE + 256,

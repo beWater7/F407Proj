@@ -4,17 +4,17 @@
 #include "stm32f4xx.h"
 #include <stdio.h>
 
-//Òý½Å¶¨Òå
+//ï¿½ï¿½ï¿½Å¶ï¿½ï¿½ï¿½
 /*******************************************************/
 #define DEBUG_USART                             USART1
 
-/* ²»Í¬µÄ´®¿Ú¹ÒÔØµÄ×ÜÏß²»Ò»Ñù£¬Ê±ÖÓÊ¹ÄÜº¯ÊýÒ²²»Ò»Ñù
-   ´®¿Ú1ºÍ´®¿Ú6  RCC_APB2PeriphClockCmd
-	 ´®¿Ú2/3/4/5ÊÇ RCC_APB1PeriphClockCmd 
+/* ï¿½ï¿½Í¬ï¿½Ä´ï¿½ï¿½Ú¹ï¿½ï¿½Øµï¿½ï¿½ï¿½ï¿½ß²ï¿½Ò»ï¿½ï¿½ï¿½ï¿½Ê±ï¿½ï¿½Ê¹ï¿½Üºï¿½ï¿½ï¿½Ò²ï¿½ï¿½Ò»ï¿½ï¿½
+   ï¿½ï¿½ï¿½ï¿½1ï¿½Í´ï¿½ï¿½ï¿½6  RCC_APB2PeriphClockCmd
+	 ï¿½ï¿½ï¿½ï¿½2/3/4/5ï¿½ï¿½ RCC_APB1PeriphClockCmd 
 */
 
 #define DEBUG_USART_CLK                         RCC_APB2Periph_USART1
-#define DEBUG_USART_BAUDRATE                    115200  //´®¿Ú²¨ÌØÂÊ
+#define DEBUG_USART_BAUDRATE                    115200  //ï¿½ï¿½ï¿½Ú²ï¿½ï¿½ï¿½ï¿½ï¿½
 
 #define DEBUG_USART_RX_GPIO_PORT                GPIOA
 #define DEBUG_USART_RX_GPIO_CLK                 RCC_AHB1Periph_GPIOA
@@ -39,6 +39,8 @@ void Usart_SendString( USART_TypeDef * pUSARTx, char *str);
 
 void usart_api_write(uint8_t *buff, uint32_t len);
 uint32_t usart_api_read(uint8_t *buff, uint32_t len);
+/* 1 = ï¿½ï¿½ï¿½ï¿½ printf/ï¿½ï¿½Ö¾ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ú½ï¿½ï¿½Ðµï¿½ XMODEM */
+extern volatile uint8_t usart_tx_quiet;
 int sram_printf(const char *format, ...);
 void waitUsartSend(USART_TypeDef * usart);
 

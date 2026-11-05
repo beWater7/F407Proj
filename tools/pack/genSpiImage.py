@@ -6,13 +6,15 @@ genSpiImage.py — 生成 W25Q128 全量 SPI NOR 镜像（离线烧录器直烧�
 
     0x000000  PART_LOADER    64K  [PartitionHeader][loader_header_t][loader.bin]
     0x010000  PART_LOADER_BK 64K  [PartitionHeader][loader_header_t][loader.bin]
-    0x600000  PART_APP1       2M   [PartitionHeader][app1.bin]
-    0x800000  PART_APP2       2M   [PartitionHeader][app2.bin]
-    0xA00000  PART_OTA        1M   [PartitionHeader][ota_flag_t(默认 active=APP1)]
-    0xB00000  PART_LOG        2M   [PartitionHeader](空)
-    0xD00000  PART_WEB        1M   [PartitionHeader][web.bin]（可选）
-    0xE00000  PART_CONFIG     1M   [PartitionHeader](空)
-    0xF00000  PART_CUSTOM     1M   [PartitionHeader](空)
+    0x020000  PART_APP1     512K  [PartitionHeader][app1.bin]
+    0x0A0000  PART_APP2     512K  [PartitionHeader][app2.bin]
+    0x120000  PART_OTA       64K  [PartitionHeader][ota_flag_t(默认 active=APP1)]
+    0x130000  PART_LOG      256K  [PartitionHeader](空)
+    0x170000  PART_MEDIA   11.5M  [PartitionHeader](空，相册/视频)
+    0xD00000  PART_WEB        1M  [PartitionHeader][web.bin]（可选）
+    0xE00000  PART_CONFIG     1M  [PartitionHeader](空)
+    0xF00000  (dtb 保留区)    16K  不属于分区表
+    0xF04000  PART_CUSTOM  1008K  [PartitionHeader](空)
 
 PartitionHeader {magic=0x55AA55AA, used_size, crc32(前8字节)}，其余填充 0xFF。
 loader blob 头 loader_header_t {magic=0x52444C32, version, size, crc32(loader.bin)}。
@@ -58,13 +60,14 @@ PARTS = {
     # name: (base, size)
     "loader":     (0x000000, 64 * 1024),
     "loader_bk":  (0x010000, 64 * 1024),
-    "app1":       (0x600000, 2 * 1024 * 1024),
-    "app2":       (0x800000, 2 * 1024 * 1024),
-    "ota":        (0xA00000, 1 * 1024 * 1024),
-    "log":        (0xB00000, 2 * 1024 * 1024),
+    "app1":       (0x020000, 512 * 1024),
+    "app2":       (0x0A0000, 512 * 1024),
+    "ota":        (0x120000, 64 * 1024),
+    "log":        (0x130000, 256 * 1024),
+    "media":      (0x170000, 0xB90000),
     "web":        (0xD00000, 1 * 1024 * 1024),
     "config":     (0xE00000, 1 * 1024 * 1024),
-    "custom":     (0xF00000, 1 * 1024 * 1024),
+    "custom":     (0xF04000, 0x0FC000),
 }
 
 PARTITION_MAGIC_HEX = f"0x{PARTITION_MAGIC:08X}"
@@ -196,6 +199,7 @@ def main() -> int:
 
     write_partition(img, *PARTS["ota"], "ota", build_ota_flag())
     write_partition(img, *PARTS["log"], "log", None)
+    write_partition(img, *PARTS["media"], "media", None)
 
     web_data = None
     if args.web_bin is not None:

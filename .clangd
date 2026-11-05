@@ -1,8 +1,9 @@
-# clangd：APP / Boot 各用各的 compile_commands.json
-# 生成：./tools/gen-compdb.sh   或  make -C app compdb && make -C bootloader compdb
+# clangd：app / loader / boot 各用各的 compile_commands.json
+# 生成：./tools/gen-compdb.sh
 #
 # 不要在仓库根目录放一份合并的 compile_commands.json，
 # 也不要给 clangd 设 --compile-commands-dir=<仓库根>，否则同名函数会串跳。
+# platform/、component/、common/ 是跟着 app 编的，默认走 app 的数据库。
 
 CompileFlags:
   QueryDriver: **/arm-none-eabi-gcc
@@ -11,16 +12,25 @@ CompileFlags:
 
 ---
 If:
-  PathMatch: .*/app/.*
-  PathExclude: .*/bootloader/.*
+  PathMatch: .*
+  PathExclude: .*/(loader|boot)/.*
 CompileFlags:
   CompilationDatabase: app
-  Add:
-    - -include
-    - app/include/generated/autoconf.h
 
 ---
 If:
-  PathMatch: .*/bootloader/.*
+  PathMatch: .*/demos/.*
 CompileFlags:
-  CompilationDatabase: bootloader
+  CompilationDatabase: demos/lcd
+
+---
+If:
+  PathMatch: .*/loader/.*
+CompileFlags:
+  CompilationDatabase: loader
+
+---
+If:
+  PathMatch: .*/boot/.*
+CompileFlags:
+  CompilationDatabase: boot

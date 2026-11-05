@@ -37,13 +37,14 @@ typedef struct storageCtrl STORAGE_CTRL_T, *STORAGE_CTRL_PTR;
 typedef enum {
     PART_LOADER,    /* loader 主区（0x000000，64K） */
     PART_LOADER_BK, /* 闲置备份分区（0x010000，64K；布局保留，boot 不再读） */
-    PART_APP1,    
-    PART_APP2,      
-    PART_OTA,      
-    PART_LOG,       
-    PART_WEB,       
-    PART_CONFIG,    
+    PART_APP1,
+    PART_APP2,
+    PART_OTA,
+    PART_LOG,
+    PART_WEB,
+    PART_CONFIG,
     PART_CUSTOM,
+    PART_MEDIA,     /* 大块媒体区：相册/视频/音频 */
     SPI_FLASH_PART_MAX
 }SPI_PART_ID_EN;
 
@@ -128,12 +129,17 @@ typedef struct storageCtrl {
 } STORAGE_CTRL_T, *STORAGE_CTRL_PTR;
 
 
+/* 与 app 侧一致：同一扇区按 16 字节追加，读 seq 最大且 CRC 通过的那条。
+ * 旧 12 字节头视为 seq=0。 */
 typedef struct
 {
     uint32_t magic;      /* 魔数 */
     uint32_t used_size;  /* 已用容量 */
-    uint32_t crc;        /* CRC32 校验（不含自身） */
+    uint32_t seq;        /* 递增序号 */
+    uint32_t crc;        /* CRC32，覆盖 magic、used_size、seq */
 } PartitionHeader;
+
+#define PARTITION_HDR_SLOTS (PARTITION_HEADER_SIZE / sizeof(PartitionHeader))
 
 
 #define HW_READ(a, b, c)                         \

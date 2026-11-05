@@ -40,8 +40,14 @@ typedef enum {
     PART_WEB,       
     PART_CONFIG,    
     PART_CUSTOM,
+    PART_MEDIA,     /* 大块媒体区：相册/视频/音频（放在原 0x020000-0x600000 空洞） */
     SPI_FLASH_PART_MAX
 }SPI_PART_ID_EN;
+
+/* 分区布局版本。必须与 f407zg.dts 里 partitions 节点的 layout 属性一致。
+ * dts_apply_partitions() 发现版本不符时拒绝旧 dtb，改用固件内置表，
+ * 防止"新固件 + 旧分区表"把 OTA 镜像写到 media 区里。 */
+#define SPI_LAYOUT_VERSION  2u
 
 
 /* 内部flash分区 */
@@ -117,21 +123,33 @@ typedef struct storageCtrl {
     /* 使用管理头管理 */
     uint8_t byManage;
 
-    uint8_t byRes[2];
+    /* >0：当前任务的写入先改 RAM 里的 size_used，管理头等到批量结束再写一次。
+     * 流式升级若每收到一块就擦管理头，既慢，掉电也会把分区长度清掉。 */
+    uint8_t hdr_defer;
 
-    /* 实现线程安全需要锁 */
+    /* 实现线程安全需要锁。读、写、擦都必须拿这把锁，SPI 命令不能交错。 */
     os_mutex_t lock;
+
+    /* 批量写的所有者。别的任务写同一介质时仍立刻落头，避免被升级的批量拖住。 */
+    os_task_handle hdr_owner;
+    uint32_t hdr_dirty;
 
     STORAGE_PART_OPS_T stPartOps;
 } STORAGE_CTRL_T, *STORAGE_CTRL_PTR;
 
 
+/* 管理头扇区里的一条记录。提交时追加到下一个空白槽，不擦掉上一份。
+ * 读的时候取 CRC 通过且 seq 最大的那条。旧的 12 字节头（无 seq）视为 seq=0。
+ * 槽满才擦整扇区重写第一条，掉电窗口从「每次提交」变成「每 256 次才有一次」。 */
 typedef struct
 {
     uint32_t magic;      /* 魔数 */
     uint32_t used_size;  /* 已用容量 */
-    uint32_t crc;        /* CRC32 校验（不含自身） */
+    uint32_t seq;        /* 递增序号，0 和 0xFFFFFFFF 留给旧头和空白槽 */
+    uint32_t crc;        /* CRC32，覆盖 magic、used_size、seq */
 } PartitionHeader;
+
+#define PARTITION_HDR_SLOTS (PARTITION_HEADER_SIZE / sizeof(PartitionHeader))
 
 
 #define HW_READ(a, b, c)    (self->stPartOps.hw_ops->hw_read(a, b, c))
@@ -146,6 +164,23 @@ void hex_dump(uint8_t part, uint32_t offset, uint32_t len, uint8_t dev_id);
 /* === 实例化函数 === */
 void FlashPartition_Init(STORAGE_CTRL_PTR self, STORAGE_PART_INFO_PTR pStPartInfo, uint8_t byPartNum, STORAGE_HW_OPS_PTR pPartHwOps);
 
+/* 把多次 partition_write 收成一次操作：中间只改 RAM 的 size_used，
+ * end 时每个被写过的分区擦/写一次管理头。abort 丢弃 RAM 里的新长度，不落头。 */
+int storage_batch_begin(STORAGE_CTRL_T *self);
+int storage_batch_end(STORAGE_CTRL_T *self);
+void storage_batch_abort(STORAGE_CTRL_T *self);
+
+/* 只动分区数据区，不改管理头、不改 size_used。
+ * 日志自己在数据区里维护环形头，不能每写一条就擦一次管理头。 */
+int spi_part_read(uint8_t part, uint32_t offset, uint8_t *buf, uint32_t len);
+int spi_part_program(uint8_t part, uint32_t offset, const uint8_t *buf, uint32_t len);
+int spi_part_erase(uint8_t part, uint32_t offset, uint32_t len);
+
+/* 读出序号最大的那份管理头。没有合法记录时返回 -1。 */
+int spi_part_hdr_load(uint8_t part, PartitionHeader *out);
+/* 追加一份新头。长度没变则不写。 */
+int spi_part_hdr_store(uint8_t part, uint32_t used_size);
+
 /* 用设备树(dts)分区表覆盖 spi_flash_table 的 addr/size/flags, 返回应用到的分区数 */
 int dts_apply_partitions(void);
 
@@ -155,6 +190,13 @@ int dts_apply_partitions(void);
 
 #define SPI_FLASH_WRITE(part, offset, buf, size) \
     (g_stSpiFlashPart.stPartOps.partition_write(&g_stSpiFlashPart, part, offset, buf, size))
+
+/* 一次逻辑操作里的多段写入（配置重建、web 的 CRC+正文、流式升级）。
+ * BEGIN 之后的 SPI_FLASH_WRITE 不擦管理头，END 时按最终 size_used 写一次。
+ * 失败路径必须 ABORT，否则本任务后续写入都不会再落头。 */
+#define SPI_FLASH_BATCH_BEGIN()  storage_batch_begin(&g_stSpiFlashPart)
+#define SPI_FLASH_BATCH_END()    storage_batch_end(&g_stSpiFlashPart)
+#define SPI_FLASH_BATCH_ABORT()  storage_batch_abort(&g_stSpiFlashPart)
 
 #define SPI_FLASH_READ(part, offset, buf, size) \
     (g_stSpiFlashPart.stPartOps.partition_read(&g_stSpiFlashPart, part, offset, buf, size))
@@ -173,6 +215,15 @@ int dts_apply_partitions(void);
 extern STORAGE_PART_INFO_T spi_flash_table[];
 
 extern STORAGE_CTRL_T g_stSpiFlashPart;
+
+/* 分区表与初始化条目：实现在 flashMng/flash_part_table.c。
+ * 产品固件和 demos/lcd 都链接同一份，改布局只需要改一处。
+ * gstFlashManage 目前固定两项（spi nor / internal），这里带长度声明，
+ * 方便 partition_info_show() 用 sizeof 遍历。 */
+#define GST_FLASH_MEDIA_NUM  2
+extern STORAGE_MANAGE_T gstFlashManage[GST_FLASH_MEDIA_NUM];
+void spi_flash_region_init(void);
+void internal_flash_region_init(void);
 
 
 /* 自定义区 */

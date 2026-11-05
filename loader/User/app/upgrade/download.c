@@ -61,7 +61,12 @@ void SerialDownload(void)
     fast = upg_wait_fast_confirm();
     if (fast) {
         Debug_USART_SetBaud(UPG_FAST_BAUD);
-        DelayMs(5);
+        /*
+         * USB-UART 主机在发完确认字节后还要 tcdrain + tcsetattr。
+         * 5ms 在系统调度或 USB 帧抖动时不够，首个 CRC 'C' 会落在主机
+         * 切速前。留 50ms 不影响传输速度，只发生在一次握手阶段。
+         */
+        DelayMs(50);
     }
     Size = Ymodem_Receive(&tab_1024[0]);
     /* 切过高速才回切 115200: 之后的完成提示/CLI 在基线速率, 对端可读 */

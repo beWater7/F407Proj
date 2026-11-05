@@ -117,58 +117,8 @@ typedef enum{
 }STORAGE_INDEX_EN;
 
 
-/*0x000000~0x020000 归 loader（主区+staging），0x600000 起为 app 区 */
-STORAGE_PART_INFO_T spi_flash_table[] = {
-    [PART_LOADER]   = { "loader",    0x000000,  64 * 1024,  PART_CRCCHECK_EN},
-    [PART_LOADER_BK]= { "loader_bk", 0x010000,  64 * 1024,  PART_CRCCHECK_EN},
-    [PART_APP1]   = { "app1",       0x600000,  2 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_APP2]   = { "app2",       0x800000,  2 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_OTA]    = { "ota_info",   0xa00000,  1 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_LOG]    = { "log",        0xb00000,  2 * 1024 * 1024},
-    [PART_WEB]    = { "web",        0xd00000,  1 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_CONFIG] = { "config",     0xe00000,  1 * 1024 * 1024,  PART_CRCCHECK_EN},
-    /* dtb 保留区 0xF00000~0xF03FFF (主槽/备份槽 各4KB) 归 dts 模块, 不占分区索引;
-     * custom 从 0xF04000 起, 大小 1MB - 16KB (与 f407zg.dts 一致) */
-    [PART_CUSTOM] = { "custom",     0xf04000,  (1 * 1024 * 1024) - (16 * 1024),  0}
-};
-
-STORAGE_HW_OPS_T spi_flash_ops = {
-    .hw_read  = hal_spi_flash_read,
-    .hw_write = hal_spi_flash_write,
-    .hw_erase = hal_spi_flash_erase_sector,
-};
-
-#define SPIFLASH_PART_NUM (sizeof(spi_flash_table)/sizeof(spi_flash_table[0]))
-
-STORAGE_CTRL_T g_stSpiFlashPart;
-
-
-#if 1
-/* 0x08000000~0x08060000 ?????????bootloader ????1 */
-STORAGE_PART_INFO_T internal_flash_table[] = {
-    [PART_FW1] =  { "FW1",      0x08008000,  256 * 1024 }, // ???1
-    [PART_FW2] =  { "FW2",      0x08060000,  256 * 1024 }, // ???2
-    [PART_RES] =  { "ota_info", 0x080A0000,  128 * 1024 }  // ??????????
-};
-
-
-STORAGE_HW_OPS_T internal_flash_ops = {
-    .hw_read  = hal_int_flash_read,
-    .hw_write = hal_int_flash_write,
-    .hw_erase = hal_int_flash_erase,
-};
-
-#define INTERNALFLASH_PART_NUM (sizeof(internal_flash_table)/sizeof(internal_flash_table[0]))
-
-STORAGE_CTRL_T g_stInternalFlashPart;
-#endif
-
-
-/* ?????? */
-STORAGE_MANAGE_T gstFlashManage[] = {
-    { "spi nor",   0xA00000,  1,  SPIFLASH_PART_NUM,      &g_stSpiFlashPart},
-    { "internal",  0x100000,  1,  INTERNALFLASH_PART_NUM, &g_stInternalFlashPart},
-};
+/* 分区表与 Flash 初始化已搬到 flashMng/flash_part_table.c，
+ * 由产品固件和 demos/lcd 共同链接，避免两处各抄一份地址。 */
 
 
 #if STACK_TRACE_DETECT
@@ -283,73 +233,22 @@ uint8_t getWebUpgrade(void)
 }
 
 /*****************************************************
- * @fn       spi_flash_region_init
- * @brief    ?????????
- * @note     ???????? SPI Flash ?????????
- * @param    ??
- * @retval   ??
- *****************************************************/
-void spi_flash_region_init(void)
-{
-    //SPI_FLASH_BulkErase();
-    dev_register(SPI_FLASH_DEV_ID, &g_stSpiFlashPart.dev);
-
-    /* SPI 与 bootloader 约定：每分区前 4K 管理头，size_used 写回 Flash。
-     * 以前 byManage 默认为 0，写入不偏移、不更新头 → boot 读 APP1 偏移错位且 used_size=0，OTA 不生效。 */
-    g_stSpiFlashPart.byManage = 1;
-
-    /* DTS: 分区表优先读 SPI flash 中的动态 dtb, 失败回落固件内置静态表。
-     * 表内 addr/size/flags 会被 dts 覆盖; dts 未描述的分区保持代码默认。 */
-    dts_load_default();
-    dts_apply_partitions();
-
-    FlashPartition_Init(&g_stSpiFlashPart, spi_flash_table, SPIFLASH_PART_NUM, &spi_flash_ops);
-}
-
-
-/*****************************************************
- * @fn       spi_flash_region_init
- * @brief    ?????????
- * @note     ???????? SPI Flash ?????????
- * @param    ??
- * @retval   ??
- *****************************************************/
-void internal_flash_region_init(void)
-{
-    // ?????????????, ?????
-    //internal_flash_erase_all();
-    //flash_data_print((uint8_t *)0x080A0000, 128);
-    dev_register(INTERNAL_FLASH_DEV_ID, &g_stInternalFlashPart.dev);
-
-    FlashPartition_Init(&g_stInternalFlashPart, internal_flash_table, INTERNALFLASH_PART_NUM, &internal_flash_ops);
-}
-
-
-
-/*****************************************************
  * @fn       partition_init_all
- * @brief    ?????????
- * @note     ???????? SPI Flash ?????????
- * @param    ??
- * @retval   ??
+ * @brief    打印各介质的分区表
+ * @note     SPI/内部 Flash 的初始化实现在 flashMng/flash_part_table.c
  *****************************************************/
 void partition_info_show(void)
 {
     int i = 0;
     int j = 0;
-    uint32_t calc_crc = 0;
     STORAGE_PART_INFO_T *part = NULL;
     PartitionHeader hdr = {0};
 
-    /* 从分区管理头刷新 size_used（PartitionRead 读的是数据区，不能用来读头） */
+    /* 从分区管理头刷新 size_used。头在扇区里可能有多份，取序号最大的那份。 */
     if (g_stSpiFlashPart.byManage) {
         for(i = 0; i < SPI_FLASH_PART_MAX; i++)
         {
-            hal_spi_flash_read(spi_flash_table[i].start_addr, (uint8_t *)&hdr, sizeof(PartitionHeader));
-
-            calc_crc = crc32_checksum((uint8_t *)&hdr, sizeof(hdr) - sizeof(hdr.crc));
-
-            if ((hdr.magic == PARTITION_MAGIC) && (hdr.crc == calc_crc))
+            if (spi_part_hdr_load((uint8_t)i, &hdr) == 0)
             {
                spi_flash_table[i].size_used = hdr.used_size;
             }
@@ -556,6 +455,45 @@ void hard_fault_handler_c(uint32_t *stack)
     printf("LR : 0x%08lX (return address)\n", (unsigned long)lr);
     printf("PC : 0x%08lX (fault address)\n", (unsigned long)pc);
     printf("PSR: 0x%08lX\n", (unsigned long)psr);
+
+    /* 故障原因寄存器：区分"总线访问出错 / 取指出错 / 栈溢出"。
+     * 直接读地址，不依赖 CMSIS 的 SCB 定义。 */
+    {
+        volatile uint32_t *cfsr  = (volatile uint32_t *)0xE000ED28UL; /* MMFSR|BFSR|UFSR */
+        volatile uint32_t *hfsr  = (volatile uint32_t *)0xE000ED2CUL;
+        volatile uint32_t *mmfar = (volatile uint32_t *)0xE000ED34UL;
+        volatile uint32_t *bfar  = (volatile uint32_t *)0xE000ED38UL;
+        uint32_t c = *cfsr;
+        uint32_t h = *hfsr;
+
+        printf("CFSR: 0x%08lX (MMFSR=%02lX BFSR=%02lX UFSR=%04lX)\n",
+               (unsigned long)c,
+               (unsigned long)(c & 0xFFU),
+               (unsigned long)((c >> 8) & 0xFFU),
+               (unsigned long)((c >> 16) & 0xFFFFU));
+        printf("HFSR: 0x%08lX\n", (unsigned long)h);
+
+        if (c & (1UL << 0))  printf("  MM: IACCVIOL  (instruction access violation)\n");
+        if (c & (1UL << 1))  printf("  MM: DACCVIOL  (data access violation, MMFAR=0x%08lX)\n",
+                                   (unsigned long)*mmfar);
+        if (c & (1UL << 8))  printf("  BF: IBUSERR   (instruction bus error)\n");
+        if (c & (1UL << 9))  printf("  BF: PRECISERR (precise data bus error, BFAR=0x%08lX)\n",
+                                   (unsigned long)*bfar);
+        if (c & (1UL << 10)) printf("  BF: IMPRECISERR (imprecise data bus error)\n");
+        if (c & (1UL << 12)) printf("  BF: STKERR    (bus error during exception stacking)\n");
+        if (c & (1UL << 13)) printf("  BF: UNSTKERR  (bus error during exception unstacking)\n");
+        if (c & (1UL << 16)) printf("  UF: UNDEFINSTR (undefined instruction)\n");
+        if (c & (1UL << 17)) printf("  UF: INVSTATE  (invalid EPSR/Thumb state)\n");
+        if (c & (1UL << 18)) printf("  UF: INVPC     (invalid PC load)\n");
+        if (c & (1UL << 24)) printf("  UF: UNALIGNED (unaligned access)\n");
+        if (c & (1UL << 25)) printf("  UF: DIVBYZERO\n");
+        if (h & (1UL << 1))  printf("  HFSR: FORCED   (escalated from a configurable fault)\n");
+        if (h & (1UL << 30)) printf("  HFSR: VECTTBL  (fault while reading vector table)\n");
+
+        if (c == 0U && h == 0U) {
+            printf("  (no fault status latched - maybe not a CPU fault?)\n");
+        }
+    }
 
     // ??? FreeRTOS ???????
     if (os_scheduler_running())
@@ -1009,17 +947,18 @@ static int app_main(void)
     /* ????shell cmd ???? */
     //sys_thread_new("sysInfo_task", sysInfo_task, NULL, 128, TASK_PRIORITY_NORMAL);
 
-#if defined(CONFIG_APP_MULTIBUTTON)
-    buttons_init();
-#endif
 
+    writeLog("APP init success\r\n");
     {
         os_task_handle h;
         h = os_task_spawn("network_task", Network_task, NULL, 256, TASK_PRIORITY_NORMAL);
         ota_register_background_task(h);
     }
 
-    //sys_thread_new("key_event", key_event_task, NULL, 128, TASK_PRIORITY_NORMAL);
+#if defined(CONFIG_APP_MULTIBUTTON)
+    buttons_init();
+    sys_thread_new("key_event", key_event_task, NULL, 128, TASK_PRIORITY_NORMAL);
+#endif
 
     // sysInfo 任务暂不启用
 #if 0 /* test code for mutex */

@@ -99,13 +99,26 @@ int rebuildCfg(uint32_t dwCrcChkSum)
     stCfgMng.dwLen   = cfgSizeArraySum();
     stCfgMng.dwCrc32 = dwCrcChkSum;
 
+    /* 管理头、参数、fate 表是同一次重建，最后写一次头。
+     * 第一段从偏移 0 开始，size_used 会收到新配置的实际长度。 */
+    if (SPI_FLASH_BATCH_BEGIN() != 0) {
+        LOGE(LOG_MOD_DEVCFG, "rebuildCfg: batch begin failed\n");
+        return RET_ERR;
+    }
     if (SPI_FLASH_WRITE(PART_CONFIG, 0, (uint8 *)&stCfgMng, sizeof(CFG_MNG_T)) < 0) {
+        SPI_FLASH_BATCH_ABORT();
         LOGE(LOG_MOD_DEVCFG, "rebuildCfg: write CFG_MNG failed\n");
         return RET_ERR;
     }
 
     if (writeDevParam() < 0) {
+        SPI_FLASH_BATCH_ABORT();
         LOGE(LOG_MOD_DEVCFG, "rebuildCfg: writeDevParam failed\n");
+        return RET_ERR;
+    }
+    if (SPI_FLASH_BATCH_END() != 0) {
+        SPI_FLASH_BATCH_ABORT();
+        LOGE(LOG_MOD_DEVCFG, "rebuildCfg: batch end failed\n");
         return RET_ERR;
     }
 

@@ -157,13 +157,26 @@ int upgrade_web(uint8 *data, uint32 len)
     /* 使用'\n'作为分隔符，避免\0导致strlen无法获取正常长度 */
     crc_prefix[CRCCHECKSUMLEN - 1] = '\n';
 
+    /* CRC 前缀和正文是同一次写入。分开落头的话，前缀会把 size_used 收成几字节。 */
+    if (SPI_FLASH_BATCH_BEGIN() != 0) {
+        os_debug("web batch begin fail\r\n");
+        return RET_ERR;
+    }
     if (SPI_FLASH_WRITE(PART_WEB, 0, crc_prefix, CRCCHECKSUMLEN)) {
+        SPI_FLASH_BATCH_ABORT();
         os_debug("web write fail (crc prefix)! len=%u\r\n",
                  (unsigned)CRCCHECKSUMLEN);
         return RET_ERR;
     }
     if (SPI_FLASH_WRITE(PART_WEB, CRCCHECKSUMLEN, data, len)) {
+        SPI_FLASH_BATCH_ABORT();
         os_debug("web write fail! len=%lu\r\n", (unsigned long)len);
+        return RET_ERR;
+    }
+    spi_flash_table[PART_WEB].size_used = len + CRCCHECKSUMLEN;
+    if (SPI_FLASH_BATCH_END() != 0) {
+        SPI_FLASH_BATCH_ABORT();
+        os_debug("web batch end fail\r\n");
         return RET_ERR;
     }
     /* 读回前 16 字节确认非 0xFF */
@@ -177,7 +190,6 @@ int upgrade_web(uint8 *data, uint32 len)
         os_printf(KERN_REPORT"web flash head: %02X %02X %02X %02X %02X %02X %02X %02X\n",
                   chk[0], chk[1], chk[2], chk[3], chk[4], chk[5], chk[6], chk[7]);
     }
-    spi_flash_table[PART_WEB].size_used = len + CRCCHECKSUMLEN;
     os_printf(KERN_REPORT"web write ok, len=%lu size_used=%lu\n",
               (unsigned long)(len + CRCCHECKSUMLEN),
               (unsigned long)spi_flash_table[PART_WEB].size_used);
@@ -496,6 +508,7 @@ typedef struct {
     uint32_t payload_need; /* hdr + all sections */
     uint32_t payload_got;
     uint8_t web_started;
+    uint8_t batch; /* 1：FW/web 多段写入还没落管理头 */
     uint8_t *loader_buf;
     uint32_t loader_len;
     uint32_t loader_got;
@@ -507,11 +520,29 @@ static __EXRAM uint8_t s_ota_web_sector[SECTOR_SIZE];
 
 static void ota_stream_reset(void)
 {
+    if (s_ota_stream.batch) {
+        /* 失败不能 END：END 会把写了一半的长度写进管理头 */
+        SPI_FLASH_BATCH_ABORT();
+        s_ota_stream.batch = 0;
+    }
     if (s_ota_stream.loader_buf) {
         os_free(s_ota_stream.loader_buf);
         s_ota_stream.loader_buf = NULL;
     }
     memset(&s_ota_stream, 0, sizeof(s_ota_stream));
+}
+
+/* 整次流式升级只开一批：APP 和 web 的管理头在 finish 成功时各写一次。 */
+static int ota_flash_batch_open(void)
+{
+    if (s_ota_stream.batch) {
+        return 0;
+    }
+    if (SPI_FLASH_BATCH_BEGIN() != 0) {
+        return -1;
+    }
+    s_ota_stream.batch = 1;
+    return 0;
 }
 
 static int ota_stream_parse_header(void)
@@ -641,6 +672,10 @@ static int ota_stream_start_web(void)
     uint8_t ph[CRCCHECKSUMLEN];
     memset(ph, '0', CRCCHECKSUMLEN - 1);
     ph[CRCCHECKSUMLEN - 1] = '\n';
+    if (ota_flash_batch_open() != 0) {
+        os_debug("stream: web batch begin fail\r\n");
+        return -1;
+    }
     if (SPI_FLASH_WRITE(PART_WEB, 0, ph, CRCCHECKSUMLEN)) {
         os_debug("stream: web placeholder write fail\r\n");
         return -1;
@@ -786,6 +821,11 @@ static int ota_stream_feed(const uint8_t *data, uint32_t len)
                 n = len;
             }
             if (n > 0) {
+                if (ota_flash_batch_open() != 0) {
+                    os_debug("stream: FW batch begin fail\r\n");
+                    st->phase = OTA_ST_ERR;
+                    return -1;
+                }
                 if (SPI_FLASH_WRITE(PART_APP1, st->fw_written, (uint8_t *)data, n)) {
                     os_debug("stream: FW write fail @%lu\r\n",
                              (unsigned long)st->fw_written);
@@ -875,6 +915,16 @@ static int ota_stream_finish(void)
     }
     if (ota_stream_finalize_web() != 0) {
         return -1;
+    }
+    /* 先把头落盘，再写 OTA 标志。标志自己是一次独立的小写入。 */
+    if (st->batch) {
+        if (SPI_FLASH_BATCH_END() != 0) {
+            SPI_FLASH_BATCH_ABORT();
+            st->batch = 0;
+            os_debug("stream: batch end fail\r\n");
+            return -1;
+        }
+        st->batch = 0;
     }
     fw_crc = crc32_finish(st->fw_crc_run);
     if (upgrade_commit_ota_flag(st->fw_len, fw_crc) != 0) {

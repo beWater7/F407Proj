@@ -69,14 +69,15 @@ typedef enum{
 
 
 
-/*0x000000~0x020000 归 loader（主区+staging），0x600000 起为 app 区 */
+/*0x000000~0x020000 归 loader（主区+备份），0x020000 起为 OTA staging */
 STORAGE_PART_INFO_T spi_flash_table[] = {
     [PART_LOADER]   = { "loader",    0x000000,  64 * 1024,            PART_CRCCHECK_EN},
     [PART_LOADER_BK]= { "loader_bk", 0x010000,  64 * 1024,            PART_CRCCHECK_EN},
-    [PART_APP1]   = { "app1",       0x600000,  2 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_APP2]   = { "app2",       0x800000,  2 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_OTA]    = { "ota_info",   0xa00000,  1 * 1024 * 1024,  PART_CRCCHECK_EN},
-    [PART_LOG]    = { "log",        0xb00000,  2 * 1024 * 1024},
+    [PART_APP1]   = { "app1",       0x020000,  512 * 1024,       PART_CRCCHECK_EN},
+    [PART_APP2]   = { "app2",       0x0a0000,  512 * 1024,       PART_CRCCHECK_EN},
+    [PART_OTA]    = { "ota_info",   0x120000,  64 * 1024,        PART_CRCCHECK_EN},
+    [PART_LOG]    = { "log",        0x130000,  256 * 1024},
+    [PART_MEDIA]  = { "media",      0x170000,  0xB90000},
     [PART_WEB]    = { "web",        0xd00000,  1 * 1024 * 1024,  PART_CRCCHECK_EN},
     [PART_CONFIG] = { "config",     0xe00000,  1 * 1024 * 1024,  PART_CRCCHECK_EN},
     /* dtb 保留区 0xF00000~0xF03FFF (主槽 0xF00000 / 备份槽 0xF01000, 各4KB)
@@ -302,9 +303,16 @@ static void loader_poll_stay_byte(void)
     }
 }
 
+/* app 打开过 IWDG 之后，复位不会关掉它。只重装计数，0xAAAA 不会把狗启动。 */
+static void iwdg_kick(void)
+{
+    IWDG->KR = 0xAAAAU;
+}
+
 void DelayMs(uint32_t ms) {
     uint32_t start = current_time;
     while ((uint32_t)(current_time - start) < ms) {
+        iwdg_kick();
         loader_poll_stay_byte();
     }
 }
@@ -338,6 +346,7 @@ static uint8_t UART_RecvByte(uint8_t *p, uint32_t timeout_ms)
 
     while ((DWT->CYCCNT - start) < wait_cycles)
     {
+        iwdg_kick();
         if (USART_GetFlagStatus(USART1, USART_FLAG_RXNE) == SET)
         {
             *p = (uint8_t)USART_ReceiveData(USART1);
@@ -842,6 +851,7 @@ int main()
      * 否则中断会取错向量。__vector_base 由链接脚本定义在 .isr_vector 起始处 */
     SCB->VTOR = (uint32_t)&__vector_base;
 
+    IWDG->KR = 0xAAAAU; /* 复位前 app 若已开看门狗，这里先续上，避免倒计时被再次复位 */
     SysTick_Config(SystemCoreClock / 1000);
     /* boot 跳转前 __disable_irq()；SRAM 变体必须在 SysTick 配好后再开中断，
      * 否则 DelayMs() 等 current_time 永远不动，卡在 SPI_FLASH_Init 之后。 */

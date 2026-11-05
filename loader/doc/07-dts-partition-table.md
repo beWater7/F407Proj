@@ -92,5 +92,7 @@ make BOARD=<board> app
 
 - SPI flash `0xF00000 .. 0xF03FFF` 为 **dtb 保留区**（主槽 `0xF00000`、备份槽 `0xF01000`，各 4KB），
   与 `platform/hal/dts.h` 的 `DTS_FLASH_PRIMARY/DTS_FLASH_BACKUP/DTS_FLASH_SLOT_MAX` 保持一致。
-- 分区 `custom` 从 `0xF04000` 开始（loader 侧静态表里的 `PART_CUSTOM=0xF00000` 为旧布局，仅作边界占位）。
+- 分区 `custom` 从 `0xF04000` 开始。
+- `partitions` 节点带 `layout` 属性，必须与固件 `SPI_LAYOUT_VERSION` 一致；
+  不一致时 app 拒绝该 dtb，退回固件内置表（当前版本 2：新增 `media` 大块媒体区）。
 - 改保留区布局需要同步：`f407zg.dts` 注释、`dts.h`、loader `ymodem.c` 里的 `DTS_FLASH_*`。

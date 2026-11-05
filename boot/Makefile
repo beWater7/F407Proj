@@ -25,7 +25,7 @@ MACRO_SUPPORT = -DUSE_STDPERIPH_DRIVER -DSTM32F40_41xxx
 
 CFLAGS = -Wall -Os -ffunction-sections -fdata-sections -mcpu=cortex-m4 -mthumb \
 	-mfpu=fpv4-sp-d16 -mfloat-abi=softfp $(MACRO_SUPPORT) -Wno-deprecated
-LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/boot.ld -Wl,--gc-sections -Wl,-Map=build/boot.map --specs=nano.specs
+LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/boot.ld -Wl,--gc-sections -Wl,-Map=build/boot.map --specs=nano.specs -Wl,--print-memory-usage
 
 INCLUDE_PATH = -I $(VENDOR_DIR)/STM32F4xx_StdPeriph_Driver/inc \
 			   -I $(VENDOR_DIR)/CMSIS/Include \

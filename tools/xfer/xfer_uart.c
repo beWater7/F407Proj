@@ -40,11 +40,15 @@ static int uart_apply_baud(int fd, int baud)
     if (cfsetispeed(&tio, spd) != 0 || cfsetospeed(&tio, spd) != 0) {
         return -1;
     }
+    /*
+     * 先丢掉旧速率下残留的输入，再切速。不能在 tcsetattr() 之后清输入：
+     * loader 收到高速确认后很快就会按新速率发 YMODEM 的 'C'，后清输入会
+     * 把这个有效握手字节一起删掉，表现为反复 "no CRC 'C'"。
+     */
+    tcflush(fd, TCIFLUSH);
     if (tcsetattr(fd, TCSANOW, &tio) != 0) {
         return -1;
     }
-    /* 切速瞬间采样到的乱码字节全部丢弃, 避免被当成协议字符 */
-    tcflush(fd, TCIFLUSH);
     return 0;
 }
 
@@ -168,6 +172,14 @@ static int uart_write(void *vctx, const uint8_t *buf, int n)
             return -1;
         }
         off += r;
+    }
+    /*
+     * write() 只表示数据进入内核缓冲。高速协商紧接着会改波特率，若不等
+     * 实际发送完成，确认字节 'B' 可能被按新速率发出，loader 在 115200
+     * 下便收不到。YMODEM 本来就逐包等 ACK，tcdrain 不会额外降低链路吞吐。
+     */
+    if (tcdrain(ctx->fd) != 0) {
+        return -1;
     }
     return n;
 }

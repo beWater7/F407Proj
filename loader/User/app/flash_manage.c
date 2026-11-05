@@ -17,7 +17,108 @@
 #include "crc.h"
 #include "bsp_led.h"
 
-extern STORAGE_HW_OPS_T spi_flash_ops; 
+extern STORAGE_HW_OPS_T spi_flash_ops;
+
+/* 旧头 12 字节，crc 在偏移 8。新头在同一扇区按 16 字节追加。 */
+static int ldr_hdr_blank(const uint8_t *raw)
+{
+    uint32_t i;
+
+    for (i = 0; i < sizeof(PartitionHeader); i++) {
+        if (raw[i] != 0xFFu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ldr_hdr_parse(const uint8_t *raw, PartitionHeader *out)
+{
+    PartitionHeader rec;
+    uint32_t old_crc;
+
+    memcpy(&rec, raw, sizeof(rec));
+    if (rec.magic == PARTITION_MAGIC && rec.seq != 0xFFFFFFFFu &&
+        crc32_checksum(raw, sizeof(rec) - sizeof(rec.crc)) == rec.crc) {
+        *out = rec;
+        return 1;
+    }
+    memcpy(&old_crc, raw + 8, sizeof(old_crc));
+    if (rec.magic == PARTITION_MAGIC && crc32_checksum(raw, 8) == old_crc) {
+        out->magic = rec.magic;
+        out->used_size = rec.used_size;
+        out->seq = 0;
+        out->crc = old_crc;
+        return 1;
+    }
+    return 0;
+}
+
+static int ldr_hdr_scan(STORAGE_CTRL_T *self, uint8_t index,
+                        PartitionHeader *best, int *blank_slot)
+{
+    uint8_t raw[sizeof(PartitionHeader)];
+    PartitionHeader cur;
+    uint32_t base;
+    uint32_t i;
+    int found = 0;
+
+    *blank_slot = -1;
+    memset(best, 0, sizeof(*best));
+    base = self->pPartInfo[index].start_addr;
+    for (i = 0; i < PARTITION_HDR_SLOTS; i++) {
+        HW_READ(base + i * sizeof(PartitionHeader), raw, sizeof(raw));
+        if (ldr_hdr_blank(raw)) {
+            *blank_slot = (int)i;
+            break;
+        }
+        if (!ldr_hdr_parse(raw, &cur)) {
+            continue;
+        }
+        if (!found || cur.seq >= best->seq) {
+            *best = cur;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static int ldr_hdr_append(STORAGE_CTRL_T *self, uint8_t index, uint32_t used_size)
+{
+    PartitionHeader now;
+    PartitionHeader best;
+    PartitionHeader back;
+    uint8_t raw[sizeof(PartitionHeader)];
+    uint32_t start;
+    uint32_t slot;
+    int blank = -1;
+    int found;
+
+    found = ldr_hdr_scan(self, index, &best, &blank);
+    if (found && best.used_size == used_size) {
+        return 0;
+    }
+    now.magic = PARTITION_MAGIC;
+    now.used_size = used_size;
+    now.seq = found ? (best.seq + 1u) : 1u;
+    if (now.seq == 0u || now.seq == 0xFFFFFFFFu) {
+        now.seq = 1u;
+    }
+    now.crc = crc32_checksum((uint8_t *)&now, sizeof(now) - sizeof(now.crc));
+    start = self->pPartInfo[index].start_addr;
+    if (blank < 0) {
+        HW_ERASE(start);
+        slot = 0;
+    } else {
+        slot = (uint32_t)blank;
+    }
+    HW_WRITE(start + slot * sizeof(now), (uint8_t *)&now, sizeof(now));
+    HW_READ(start + slot * sizeof(now), raw, sizeof(raw));
+    if (!ldr_hdr_parse(raw, &back) || back.used_size != now.used_size || back.seq != now.seq) {
+        return -1;
+    }
+    return 0;
+} 
 extern STORAGE_HW_OPS_T internal_flash_ops;
 
 extern STORAGE_CTRL_T g_stSpiFlashPart;
@@ -110,7 +211,6 @@ static int flash_partition_erase(STORAGE_CTRL_T *self,  uint8_t index, uint32_t 
 static int flash_partition_write(STORAGE_CTRL_T *self, uint8_t index, uint32_t offset, uint8_t *data, uint32_t len)
 {
     // 计算需要擦除的范围
-    PartitionHeader hdr = {0};
     uint32_t start_addr = self->pPartInfo[index].start_addr;
     uint32_t write_addr = start_addr + offset;  /* 数据区起始 + offset */
     uint32_t end_addr = 0;
@@ -166,26 +266,16 @@ static int flash_partition_write(STORAGE_CTRL_T *self, uint8_t index, uint32_t o
         #endif
     }
 
-    /* === 是否需要更新 used_size 并重写头 === */
+    /* 追加一份管理头。长度没变时 ldr_hdr_append 自己跳过。 */
     new_end = offset + len;
-    if (new_end > hdr.used_size)
+    if (self->pPartInfo[index].byManage)
     {
-        /* 写入新头 */
-        hdr.magic = PARTITION_MAGIC;
-        hdr.used_size = new_end;
-        hdr.crc = crc32_checksum((uint8_t *)&hdr, sizeof(hdr) - sizeof(hdr.crc));
-
-        STOR_PRINT("after write hdr.used_size:%d hdr.crc:0x%08x\n",hdr.used_size,hdr.crc);
-
-        self->pPartInfo[index].size_used = hdr.used_size;
-
-        /* 注意！写头必须是头扇区的地址，不要偏移！ */
-        if(self->pPartInfo[index].byManage)
+        if (ldr_hdr_append(self, index, new_end) != 0)
         {
-            HW_ERASE(start_addr);  // 擦头扇区
-            HW_WRITE(start_addr, (uint8_t *)&hdr, sizeof(PartitionHeader));
+            return -1;
         }
     }
+    self->pPartInfo[index].size_used = new_end;
 
     return 0;
 }
@@ -220,8 +310,14 @@ static int flash_partition_read(STORAGE_CTRL_T *self, uint8_t index, uint32_t of
     /* 读取范围校验,   目前仅对spi flash 生效    */
     if(self->pPartInfo[index].byManage)
     {
-        /* 读取头，获取合法已用长度 */
-        HW_READ(start_addr, (uint8_t *)&hdr, sizeof(PartitionHeader));
+        /* 读取头，获取合法已用长度。扇区里可能有多份，取序号最大的那份。 */
+        {
+            int blank = -1;
+
+            if (!ldr_hdr_scan(self, index, &hdr, &blank)) {
+                hdr.used_size = 0;
+            }
+        }
         #if 1
         /* 读起始地址超出已用范围 */
         if(offset >= hdr.used_size)
@@ -479,11 +575,6 @@ uint32 getPartitionAddr(uint8_t index, uint8_t id)
  *****************************************************/
 void FlashPartition_Init(STORAGE_CTRL_PTR self, STORAGE_PART_INFO_PTR pStPartInfo, uint8_t byPartNum, STORAGE_HW_OPS_PTR pPartHwOps)
 {
-    uint32_t calc_crc = 0;
-    uint32_t addr = 0;
-    (void)addr;
-    uint32_t end_addr = 0;
-    (void)end_addr;
     PartitionHeader hdr = {0};
     uint8_t i = 0;
 
@@ -516,47 +607,18 @@ void FlashPartition_Init(STORAGE_CTRL_PTR self, STORAGE_PART_INFO_PTR pStPartInf
         {
             continue;
         }
-        /* 读取头 */
-        HW_READ(self->pPartInfo[i].start_addr, (uint8_t *)&hdr, sizeof(PartitionHeader));
-
-        /* crc 用来保护的是头的可靠性 —— 防止断电或异常写操作把头破坏了，造成头信息混乱。
-         * 它不是用来保证数据区的完整性的!, 如果管理头保存分区的CRC可能效率很低, 数据的正确性由应用层完成校验
-         */
-        calc_crc = crc32_checksum((uint8_t *)&hdr, sizeof(hdr) - sizeof(hdr.crc));
-
-        /* 检验分区管理头 */
-        if ((hdr.magic == PARTITION_MAGIC) && (hdr.crc == calc_crc))
+        /* 头只保证长度没被写花。取序号最大的那份；没有合法记录就当成空。 */
         {
-            /* 有效，直接使用 */
-            self->pPartInfo[i].size_used = hdr.used_size;
-        }
-        else
-        {
-            #if 0
-                        /* 管理头错误直接全擦除 */
-            os_debug("name:%s hdr.magic: %d hdr.crc: %d Partition header CRC error, "
-                      "erasing whole partition...\n",
-                      self->pPartInfo[i].name, hdr.magic, hdr.crc);         
-            addr = self->pPartInfo[i].start_addr;
-            end_addr = addr + self->pPartInfo[i].size;
-            (void)end_addr;
-            if(flash_partition_erase(self, i, addr, end_addr))
+            int blank = -1;
+
+            if (ldr_hdr_scan(self, i, &hdr, &blank))
             {
-                os_debug("partition_erase err!\n");
-                return;
+                self->pPartInfo[i].size_used = hdr.used_size;
             }
-            
-            /* 写入新头 */
-            hdr.magic = PARTITION_MAGIC;
-            hdr.used_size = 0;
-            hdr.crc = crc32_checksum((uint8_t *)&hdr, sizeof(hdr) - sizeof(hdr.crc));
-
-            //flash_data_print((uint8_t *)0x080A0000, 128);
-            HW_WRITE(self->pPartInfo[i].start_addr, (uint8_t *)&hdr, sizeof(PartitionHeader));
-            //flash_data_print((uint8_t *)0x080A0000, 128);
-            os_debug("new hdr.crc:0x%08x\n", hdr.crc);
-            #endif
-            self->pPartInfo[i].size_used = 0;
+            else
+            {
+                self->pPartInfo[i].size_used = 0;
+            }
         }
 #if STORAGE_MNG_DEBUG
         os_printf(

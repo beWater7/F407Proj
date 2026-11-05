@@ -28,6 +28,10 @@ static void board_iwdg_init(void)
 
 void hal_board_init(void)
 {
+    /* 若上次已经开过看门狗，复位后它还在走。先续上，再做 LCD 这类耗时初始化。
+     * 0xAAAA 只重装计数，不会在首次上电时把狗打开。 */
+    IWDG->KR = 0xAAAAU;
+
     /* 调试串口 */
     Debug_USART_Config();
 
@@ -60,6 +64,10 @@ void hal_board_init(void)
 
     /* DWT 供 DHT11 等微秒延时；DHT11_Init 延后到首次读取，避免影响启动 */
     CPU_TS_TmrInit();
+
+    /* 并口 LCD 不在这里初始化：它只属于 demos/lcd（板级驱动在
+     * platform/stm32f4/drivers/lcd/，由该 demo 的 Makefile 显式编译）。
+     * 产品固件没有屏，hal_board_init() 不再碰 FSMC 的 NE3。 */
 
     /* 最后使能看门狗：前面的初始化都是线性执行，8s 窗口足够 */
     board_iwdg_init();

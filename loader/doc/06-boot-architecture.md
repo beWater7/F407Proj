@@ -64,13 +64,15 @@ flowchart TD
 ```text
 [0x000000] PART_LOADER    64K    loader blob（可 OTA，boot 主源）
 [0x010000] PART_LOADER_BK 64K    闲置备份分区（布局保留，boot 不再读）
-[0x600000] PART_APP1        2M   app 固件源
-[0x800000] PART_APP2        2M   app 固件源
-[0xA00000] PART_OTA         1M   ota_flag_t（active 槽 + 升级标志）
-[0xB00000] PART_LOG         2M
-[0xD00000] PART_WEB         1M   web.bin
-[0xE00000] PART_CONFIG      1M
-[0xF00000] PART_CUSTOM      1M
+[0x020000] PART_APP1     512K   app 固件源（OTA staging，上限 256K）
+[0x0A0000] PART_APP2     512K   app 固件源（双槽 staging）
+[0x120000] PART_OTA       64K   ota_flag_t（active 槽 + 升级标志）
+[0x130000] PART_LOG      256K
+[0x170000] PART_MEDIA   11.5M   相册/视频/音频数据
+[0xD00000] PART_WEB        1M   web.bin
+[0xE00000] PART_CONFIG     1M
+[0xF00000] (dtb 保留区)    16K   主槽/备份槽各 4KB
+[0xF04000] PART_CUSTOM  1008K
 ```
 
 分区表两侧各一份（`bootloader/User/app/main.c` 与 `app/User/app/main.c` 的 `spi_flash_table[]`），**修改必须同步**。

@@ -60,12 +60,12 @@ grant_current_devices
 cd "$SCRIPT_DIR" || exit 1
 
 if has_dialout_now; then
-  exec python3 "$SCRIPT_DIR/serialTerm.py" "$@"
+  exec /usr/bin/python3 "$SCRIPT_DIR/serialTerm.py" "$@"
 fi
 
 # 已在组内但当前 shell 未带上该组：用 sg 无需重新登录
 if user_in_dialout && command -v sg >/dev/null 2>&1; then
-  exec sg dialout -c "cd \"$SCRIPT_DIR\" && SERIAL_LOG_DIR=\"$LOG_DIR\" exec python3 \"$SCRIPT_DIR/serialTerm.py\" $(printf '%q ' "$@")"
+  exec sg dialout -c "cd \"$SCRIPT_DIR\" && SERIAL_LOG_DIR=\"$LOG_DIR\" exec /usr/bin/python3 \"$SCRIPT_DIR/serialTerm.py\" $(printf '%q ' "$@")"
 fi
 
-exec python3 "$SCRIPT_DIR/serialTerm.py" "$@"
+exec /usr/bin/python3 "$SCRIPT_DIR/serialTerm.py" "$@"

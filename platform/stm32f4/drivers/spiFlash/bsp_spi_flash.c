@@ -670,31 +670,28 @@ void SPI_FLASH_WriteEnable(void)
 void SPI_FLASH_WaitForWriteEnd(void)
 {
   u8 FLASH_Status = 0;
+  uint32_t spins = 0;
 
-  /* ??? FLASH: CS ?? */
+  /* 扇区擦除最长约 400ms。原先只轮询 0x1000 次（几毫秒）就放弃，
+   * 而且超时返回时 CS 还拉着，后面的页编程会被芯片丢掉。 */
   SPI_FLASH_CS_LOW();
-
-  /* ???? ????????? ???? */
   SPI_FLASH_SendByte(W25X_ReadStatusReg);
 
-  SPITimeout = SPIT_FLAG_TIMEOUT;
-  /* ??FLASH???????? */
   do
   {
-    /* ???FLASH???????????? */
-    FLASH_Status = SPI_FLASH_SendByte(Dummy_Byte);	 
-
-    {
-      if((SPITimeout--) == 0) 
-      {
-        SPI_TIMEOUT_UserCallback(4);
-        return;
-      }
-    } 
+    FLASH_Status = SPI_FLASH_SendByte(Dummy_Byte);
+    spins++;
+    if ((spins & 0x3FFu) == 0u) {
+      IWDG->KR = 0xAAAAU;
+    }
+    /* 状态时钟大约 1us 一次，200 万次约 2 秒，盖住擦除上限 */
+    if (spins > 2000000u) {
+      SPI_TIMEOUT_UserCallback(4);
+      break;
+    }
   }
-  while ((FLASH_Status & WIP_Flag) == SET); /* ?????????? */
+  while ((FLASH_Status & WIP_Flag) == SET);
 
-  /* ?????  FLASH: CS ?? */
   SPI_FLASH_CS_HIGH();
 }
 

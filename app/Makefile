@@ -25,6 +25,9 @@ STRIP   = $(PREFIX)strip
 
 # Kconfig：可选功能裁减（Boot 不参与）
 AUTOCONF_H = $(PROJECT_DIR)/include/generated/autoconf.h
+# genconfig 的 shebang 是 `env python3`。PATH 里若排着别的虚拟环境，
+# 会进那个环境，看不到 ~/.local 里的 kconfiglib。固定用系统解释器。
+KCONFIG_PY := /usr/bin/python3
 -include $(PROJECT_DIR)/.config
 
 MACRO_SUPPORT= -DUSE_STDPERIPH_DRIVER -DSTM32F40_41xxx 
@@ -34,7 +37,7 @@ CFLAGS = -Wall -Os -ffunction-sections -fdata-sections -mcpu=cortex-m4 -mthumb -
 	-include $(AUTOCONF_H)
 
 # 无感双槽：同一套 .o 分别链到 APP1(0x08008000) / APP2(0x08060000)
-LDFLAGS_COMMON = -Wl,--gc-sections --specs=nano.specs -lm
+LDFLAGS_COMMON = -Wl,--gc-sections --specs=nano.specs -lm -Wl,--print-memory-usage
 LDFLAGS_APP1 = -T $(PLATFORM)/boards/$(BOARD)/link_app1.ld -Wl,-Map=$(BUILD_DIR)/app1.map $(LDFLAGS_COMMON)
 LDFLAGS_APP2 = -T $(PLATFORM)/boards/$(BOARD)/link_app2.ld -Wl,-Map=$(BUILD_DIR)/app2.map $(LDFLAGS_COMMON)
 # 兼容旧目标名：默认链到 APP1
@@ -96,6 +99,9 @@ endif
 ifneq ($(CONFIG_APP_CAN),y)
 EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/can/
 endif
+# LCD 驱动（platform/.../drivers/lcd）：只在 demos/lcd 里编译。
+# 产品固件不带屏，这条排除是常开的。
+EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/drivers/lcd/
 # diskio.c 在 User/app/fatfs，仅 FATFS 开启时编
 EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/fatfs/
 # USB Host 库（OTG_FS 驱动 + Host 栈 + MSC 类），未开启时整体不编
@@ -203,8 +209,8 @@ $(PROJECT_DIR)/.config:
 $(AUTOCONF_H): $(PROJECT_DIR)/.config $(PROJECT_DIR)/Kconfig
 	@mkdir -p $(dir $@)
 	@echo "GEN $@"
-	@PATH="$(HOME)/.local/bin:$$PATH" KCONFIG_CONFIG=$(PROJECT_DIR)/.config \
-		genconfig --header-path $@
+	@KCONFIG_CONFIG=$(PROJECT_DIR)/.config \
+		$(KCONFIG_PY) $(HOME)/.local/bin/genconfig --header-path $@
 
 .PHONY: menuconfig nconfig guiconfig syncconfig all clean upg compdb fsdata
 menuconfig:

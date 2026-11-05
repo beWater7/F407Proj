@@ -15,6 +15,7 @@
 #include "os_mutex.h"
 #include "os_task.h"
 #include "os_log.h"
+#include "log.h"
 #include "ping.h"
 #include "flash_manage.h"
 #include "dts.h"
@@ -645,8 +646,8 @@ void sys_hex_dump(void *arg)
     if(argc < 4)
     {
         printk("\r\nusage: hex_dump <part> <offset> <len>\r\n"
-               "  part: 0=app1 1=app2 2=ota 3=log 4=web 5=config 6=custom\r\n"
-               "  eg:   hex_dump 4 0 64\r\n");
+               "  part: 0=loader 1=loader_bk 2=app1 3=app2 4=ota 5=log 6=web 7=config 8=custom 9=media\r\n"
+               "  eg:   hex_dump 9 0 64\r\n");
         printk("%s", SHELL_PROMPT);
         return;
     }
@@ -702,7 +703,7 @@ static void sys_web_test(void *arg)
 void sys_clear_log(void *arg)
 {
 	UNUSED_ARG(arg);
-	SPI_FLASH_ERASE_ALL(PART_LOG);
+	log_reset();
 	printk("log erase success!\r\n");
 	printk("%s", SHELL_PROMPT);
 }
@@ -924,11 +925,7 @@ static void sys_dts(void *arg)
 /* end */
 
 /*******************************************************************************
-??????shell_conteol_register
-????????????
-???????????
-???????????
-???????
+shell_conteol_register: 注册命令
 *******************************************************************************/
 void shell_conteol_register(void)
 {

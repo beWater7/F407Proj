@@ -26,19 +26,17 @@
 #include "crc.h"
 #include "loader_meta.h"
 
-/* 与 flash_manage.h 的 PartitionHeader 一致 */
+/* 与 flash_manage.h 的 PartitionHeader 一致。
+ * 管理头扇区里按 16 字节追加，读 seq 最大且 CRC 通过的那条。
+ * 旧固件的头是 12 字节（magic、used_size、crc），当作 seq=0。 */
 #define PARTITION_MAGIC     0x55AA55AAu
 #define PART_HEADER_SIZE    0x1000u
+#define PART_HDR_REC        16u
+#define PART_HDR_LEGACY_CRC 8u
 
 #define APP1_ADDRESS        0x08008000u
 #define APP2_ADDRESS        0x08060000u
 #define APP_FLASH_SIZE      0x40000u
-
-typedef struct {
-    uint32_t magic;
-    uint32_t used_size;
-    uint32_t crc;
-} stage_part_hdr_t;
 
 typedef void (*jump_cb)(void);
 
@@ -52,10 +50,18 @@ void SysTick_Handler(void)
 /* reset_handler.s 无条件调用 FSMC_SRAM_Init；stage0 不使用外部 PSRAM，空实现 */
 void FSMC_SRAM_Init(void) {}
 
+/* app 打开过 IWDG 之后，复位不会关掉它。这里只重装计数，不会把狗启动。 */
+static void iwdg_kick(void)
+{
+    IWDG->KR = 0xAAAAU;
+}
+
 static void DelayMs(uint32_t ms)
 {
     uint32_t start = g_tick;
-    while ((uint32_t)(g_tick - start) < ms);
+    while ((uint32_t)(g_tick - start) < ms) {
+        iwdg_kick();
+    }
 }
 
 /* ==================== 串口 ==================== */
@@ -74,6 +80,7 @@ static uint8_t uart_getc(uint8_t *p, uint32_t timeout_ms)
         timeout_ms = 1u;
     }
     while ((uint32_t)(g_tick - start) < timeout_ms) {
+        iwdg_kick();
         uint32_t sr = DEBUG_USART->SR;
         if (sr & USART_FLAG_ORE) {
             (void)DEBUG_USART->DR;
@@ -156,28 +163,82 @@ static void jump_app(uint32_t app_addr)
     while (1) {}
 }
 
+/* 从管理头扇区里挑 seq 最大的合法记录。空白槽后面不会再有记录。 */
+static int part_hdr_pick(uint32_t spi_base, uint32_t *used)
+{
+    static uint8_t sec[PART_HEADER_SIZE];
+    uint32_t magic;
+    uint32_t used_sz;
+    uint32_t seq_v;
+    uint32_t crc_v;
+    uint32_t old_crc;
+    uint32_t best_seq = 0;
+    uint32_t best_used = 0;
+    uint32_t i;
+    int found = 0;
+
+    SPI_FLASH_BufferRead(spi_base, sec, PART_HEADER_SIZE);
+    for (i = 0; i < (PART_HEADER_SIZE / PART_HDR_REC); i++) {
+        const uint8_t *raw = sec + i * PART_HDR_REC;
+        int b;
+        int blank = 1;
+
+        for (b = 0; b < (int)PART_HDR_REC; b++) {
+            if (raw[b] != 0xFFu) {
+                blank = 0;
+                break;
+            }
+        }
+        if (blank) {
+            break;
+        }
+
+        memcpy(&magic, raw + 0, 4);
+        memcpy(&used_sz, raw + 4, 4);
+        memcpy(&seq_v, raw + 8, 4);
+        memcpy(&crc_v, raw + 12, 4);
+        if (magic == PARTITION_MAGIC && seq_v != 0xFFFFFFFFu &&
+            crc32_checksum(raw, 12) == crc_v) {
+            if (!found || seq_v >= best_seq) {
+                best_seq = seq_v;
+                best_used = used_sz;
+                found = 1;
+            }
+            continue;
+        }
+        memcpy(&old_crc, raw + PART_HDR_LEGACY_CRC, 4);
+        if (magic == PARTITION_MAGIC &&
+            crc32_checksum(raw, PART_HDR_LEGACY_CRC) == old_crc) {
+            if (!found) {
+                best_seq = 0;
+                best_used = used_sz;
+                found = 1;
+            }
+        }
+    }
+    if (!found) {
+        return -1;
+    }
+    *used = best_used;
+    return 0;
+}
+
 /* ==================== loader 加载 ==================== */
 /* 从 SPI 分区读 loader：base 为分区基址，分区头占 0x1000 */
 static int loader_load_from_spi(uint32_t spi_base)
 {
-    stage_part_hdr_t ph;
     loader_header_t lh;
     uint32_t crc;
+    uint32_t used_sz;
 
-    SPI_FLASH_BufferRead(spi_base, (uint8_t *)&ph, sizeof(ph));
-    if (ph.magic != PARTITION_MAGIC ||
-        crc32_checksum((const uint8_t *)&ph, sizeof(ph) - sizeof(ph.crc)) != ph.crc) {
-        printf("[boot] SPI 0x%06lx: part hdr bad magic=0x%08lx exp=0x%08lx "
-               "crc=0x%08lx\n",
-               (unsigned long)spi_base,
-               (unsigned long)ph.magic, (unsigned long)PARTITION_MAGIC,
-               (unsigned long)ph.crc);
+    if (part_hdr_pick(spi_base, &used_sz) != 0) {
+        printf("[boot] SPI 0x%06lx: part hdr bad\n", (unsigned long)spi_base);
         return -1;
     }
-    if (ph.used_size < sizeof(lh) ||
-        ph.used_size > PART_HEADER_SIZE + LOADER_MAX_SIZE) {
+    if (used_sz < sizeof(lh) ||
+        used_sz > PART_HEADER_SIZE + LOADER_MAX_SIZE) {
         printf("[boot] SPI 0x%06lx: used_size %lu bad (need %lu~%lu)\n",
-               (unsigned long)spi_base, (unsigned long)ph.used_size,
+               (unsigned long)spi_base, (unsigned long)used_sz,
                (unsigned long)sizeof(lh),
                (unsigned long)(PART_HEADER_SIZE + LOADER_MAX_SIZE));
         return -1;
@@ -204,7 +265,7 @@ static int loader_load_from_spi(uint32_t spi_base)
     }
     printf("[boot] SPI 0x%06lx: loader ver=0x%08lx size=%lu used=%lu crc ok\n",
            (unsigned long)spi_base, (unsigned long)lh.version,
-           (unsigned long)lh.size, (unsigned long)ph.used_size);
+           (unsigned long)lh.size, (unsigned long)used_sz);
     return 0;
 }
 
@@ -408,6 +469,7 @@ int main(void)
     uint32_t loader_size = 0;
     int i;
 
+    iwdg_kick();
     SysTick_Config(SystemCoreClock / 1000);
     Debug_USART_Config();
     LED_GPIO_Config();

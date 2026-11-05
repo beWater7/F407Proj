@@ -14,8 +14,8 @@ build/
 *.axf
 *.out
 *.bin
+demos/lcd/include/weather_secrets.h
 
-# Keep intentional source/data bins if any are added later under ! patterns.
 # Firmware packages are generated (see below).
 
 /dist/

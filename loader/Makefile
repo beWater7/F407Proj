@@ -71,7 +71,7 @@ endif
 
 all: $(BUILD_DIR)/$(PROJECT).bin
 
-RAM_LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/loader.ld -Wl,--gc-sections -Wl,-Map=build/loader.map --specs=nano.specs
+RAM_LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/loader.ld -Wl,--gc-sections -Wl,-Map=build/loader.map --specs=nano.specs -Wl,--print-memory-usage
 
 $(BUILD_DIR)/$(PROJECT).elf: $(OBJS)
 	@mkdir -p $(BUILD_DIR)
@@ -82,7 +82,7 @@ $(BUILD_DIR)/$(PROJECT).bin: $(BUILD_DIR)/$(PROJECT).elf
 	@echo "BIN $@"
 	$(Q)$(OBJCOPY) -O binary $< $@
 
-FLASH_LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/loader_flash.ld -Wl,--gc-sections -Wl,-Map=build/loader_flash.map --specs=nano.specs
+FLASH_LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/loader_flash.ld -Wl,--gc-sections -Wl,-Map=build/loader_flash.map --specs=nano.specs -Wl,--print-memory-usage
 
 $(BUILD_DIR)/loader_flash.elf: $(OBJS)
 	@mkdir -p $(BUILD_DIR)
