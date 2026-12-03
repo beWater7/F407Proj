@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include "os_debug.h"
+#include "os_task.h"
 #include "malloc.h"
 #include "shell.h"
 #include "lwip/sys.h"
@@ -24,6 +25,7 @@
 #include "safe_utils.h"
 #include "shell_src.h"
 #include "telnet_server.h"
+#include "web_term.h"
 
 
 #if 0 
@@ -688,7 +690,9 @@ void telnet_session_task(void *arg)
              * 单独起一个任务处理指令
              */
             shell_exec_cmdlist(session->recv_buffer, NULL);
+            webterm_shell_enter();
             shell_input(&shellx ,session->recv_buffer ,strlen(session->recv_buffer));
+            webterm_shell_leave();
 #endif
             /* 清空recvbuffer */
             memset(session->recv_buffer, 0, sizeof(session->recv_buffer));

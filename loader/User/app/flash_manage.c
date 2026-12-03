@@ -124,6 +124,23 @@ extern STORAGE_HW_OPS_T internal_flash_ops;
 extern STORAGE_CTRL_T g_stSpiFlashPart;
 extern STORAGE_CTRL_T g_stInternalFlashPart; 
 
+/* 供 upgrade 流程在覆盖写分区头扇区后，把真实 used_size 重新落盘。
+ * upg_finalize_web_prefix() 会整扇区回写 4KB，loader 的 offset==0 写入会把
+ * 头部 used_size 置成 4096；这里再追加一条正确长度的头。 */
+int spi_part_hdr_store(uint8_t part, uint32_t used_size)
+{
+    STORAGE_CTRL_T *self = &g_stSpiFlashPart;
+
+    if (self->pPartInfo == NULL || part >= self->byPartNum) {
+        return -1;
+    }
+    if (ldr_hdr_append(self, part, used_size) != 0) {
+        return -1;
+    }
+    self->pPartInfo[part].size_used = used_size;
+    return 0;
+}
+
 /*****************************************************
  * @fn       flash_partition_write
  * @brief    storage partition write
@@ -150,14 +167,15 @@ static int flash_partition_erase(STORAGE_CTRL_T *self,  uint8_t index, uint32_t 
     {
         /* SPI flash */
         start_addr += PARTITION_HEADER_SIZE;
-        /* end_addr 不能加管理头偏移, 因为会造成误擦除 */
-        //end_addr += PARTITION_HEADER_SIZE;
-        sector_start = start_addr & ~(SECTOR_SIZE - 1); // 向下对齐
-        if(end_addr == self->pPartInfo[index].start_addr + self->pPartInfo[index].size)
-        {
-            end_addr -= 1;
+        /* end_addr 不能加管理头偏移, 因为会造成误擦除。
+         * end_addr 是开区间 [start,end)；先减 1 再对齐，避免 end 恰好
+         * 落在扇区边界时多擦下一个扇区（upg_finalize_web_prefix() 的
+         * 4KB 回写会把第二个数据扇区擦成 0xFF，网页只加载 4KB）。 */
+        if (end_addr > start_addr) {
+            end_addr -= 1U;
         }
-        sector_end = (end_addr) & ~(SECTOR_SIZE - 1);
+        sector_start = start_addr & ~(SECTOR_SIZE - 1); // 向下对齐
+        sector_end = end_addr & ~(SECTOR_SIZE - 1);
         dwUnitLen = SECTOR_SIZE;
     }
     else

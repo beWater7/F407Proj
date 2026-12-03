@@ -28,8 +28,7 @@
      *
      *   0x000000  loader      64K     boot 从这里加载 loader
      *   0x010000  loader_bk   64K     备用槽(boot 不再读, 保留)
-     *   0x020000  app1       512K     OTA staging, 上限 APP_FLASH_SIZE=256K
-     *   0x0A0000  app2       512K     双槽 OTA 的第二个 staging
+     *   0x020000  app          1M     网页升级暂存一份镜像。正文再扣 4KB 管理头
      *   0x120000  ota_info    64K     只存 ota_flag_t
      *   0x130000  log        256K     预留持久日志区
      *   0x170000  media     11.5M     相册/视频/音频数据(原 0x020000-0x600000 空洞)
@@ -39,11 +38,10 @@
      *   0xF04000  custom    1008K     通用数据区
      */
     partitions {
-        layout = <2>;
+        layout = <3>;
         loader@0x000000    { reg = <0x000000 0x010000>; crc = <1>; };
         loader_bk@0x010000 { reg = <0x010000 0x010000>; crc = <1>; };
-        app1@0x020000      { reg = <0x020000 0x080000>; crc = <1>; };
-        app2@0x0A0000      { reg = <0x0A0000 0x080000>; crc = <1>; };
+        app@0x020000       { reg = <0x020000 0x100000>; crc = <1>; };
         ota_info@0x120000  { reg = <0x120000 0x010000>; crc = <1>; };
         log@0x130000       { reg = <0x130000 0x040000>; crc = <0>; };
         media@0x170000     { reg = <0x170000 0xB90000>; crc = <0>; };

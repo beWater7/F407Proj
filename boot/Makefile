@@ -12,6 +12,8 @@ BOARD ?= f407zg
 PLATFORM := $(PROJ_ROOT)/platform
 # vendor 暂用 loader 侧 StdPeriph/CMSIS（合并到 platform/stm32f4/vendor 可另一步）
 VENDOR_DIR := $(PROJ_ROOT)/loader/Libraries
+include $(PLATFORM)/boards/$(BOARD)/app_slot.mk
+.DEFAULT_GOAL := all
 BUILD_DIR = build
 OBJ_DIR = $(BUILD_DIR)/obj
 
@@ -68,14 +70,14 @@ else
 Q := @
 endif
 
-all: $(BUILD_DIR)/$(PROJECT).elf $(BUILD_DIR)/$(PROJECT).bin
+all: $(APP_SLOT_CFG) $(BUILD_DIR)/$(PROJECT).elf $(BUILD_DIR)/$(PROJECT).bin
 	@echo "== boot.bin built =="
 	@$(SIZE) $(BUILD_DIR)/$(PROJECT).elf
 
-$(BUILD_DIR)/$(PROJECT).elf: $(OBJS)
+$(BUILD_DIR)/$(PROJECT).elf: $(OBJS) $(APP_SLOT_CFG)
 	@mkdir -p $(BUILD_DIR)
 	@echo "LD  $@"
-	$(Q)$(LD) $(CFLAGS) $(INCLUDE_PATH) $^ $(LDFLAGS) -o $@
+	$(Q)$(LD) $(CFLAGS) $(INCLUDE_PATH) $(OBJS) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/$(PROJECT).bin: $(BUILD_DIR)/$(PROJECT).elf
 	@echo "BIN $@"
@@ -84,7 +86,7 @@ $(BUILD_DIR)/$(PROJECT).bin: $(BUILD_DIR)/$(PROJECT).elf
 $(OBJ_DIR)/loader/Libraries/%.o: CFLAGS += -Wno-deprecated -Wno-unused-parameter -Wno-misleading-indentation
 $(OBJ_DIR)/platform/%.o: CFLAGS += -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable
 
-$(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.c
+$(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.c $(APP_SLOT_CFG)
 	@mkdir -p $(dir $@)
 	@echo "CC  $<"
 	$(Q)$(CC) $(CFLAGS) $(INCLUDE_PATH) -c $< -o $@

@@ -36,9 +36,19 @@ CFLAGS = -Wall -Os -ffunction-sections -fdata-sections -mcpu=cortex-m4 -mthumb -
 	-Werror=implicit-function-declaration -Werror=return-type -Wno-incompatible-pointer-types -Wno-int-conversion \
 	-include $(AUTOCONF_H)
 
-# 无感双槽：同一套 .o 分别链到 APP1(0x08008000) / APP2(0x08060000)
-LDFLAGS_COMMON = -Wl,--gc-sections --specs=nano.specs -lm -Wl,--print-memory-usage
-LDFLAGS_APP1 = -T $(PLATFORM)/boards/$(BOARD)/link_app1.ld -Wl,-Map=$(BUILD_DIR)/app1.map $(LDFLAGS_COMMON)
+include $(PLATFORM)/boards/$(BOARD)/app_slot.mk
+# 菜单 Build → Link-time optimization。.config 里 CONFIG_APP_LTO=y 时，
+# 编译和链接都带 -flto。汇编仍走普通路径。
+ifeq ($(CONFIG_APP_LTO),y)
+LTO_CFLAGS := -flto
+else
+LTO_CFLAGS :=
+endif
+# 产品镜像用菜单生成的 link_app_gen.ld。双槽第二份仍是 link_app2.ld。
+# -L 让脚本里的 INCLUDE link_app_sections.ld 能找到同目录的段布局。
+LDFLAGS_COMMON = -Wl,--gc-sections -Wl,-L,$(PLATFORM)/boards/$(BOARD) \
+	--specs=nano.specs -lm -Wl,--print-memory-usage $(LTO_CFLAGS)
+LDFLAGS_APP1 = -T $(APP_LDSCRIPT) -Wl,-Map=$(BUILD_DIR)/app1.map $(LDFLAGS_COMMON)
 LDFLAGS_APP2 = -T $(PLATFORM)/boards/$(BOARD)/link_app2.ld -Wl,-Map=$(BUILD_DIR)/app2.map $(LDFLAGS_COMMON)
 # 兼容旧目标名：默认链到 APP1
 LDFLAGS = $(LDFLAGS_APP1)
@@ -104,15 +114,10 @@ endif
 EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/drivers/lcd/
 # diskio.c 在 User/app/fatfs，仅 FATFS 开启时编
 EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/fatfs/
-# USB Host 库（OTG_FS 驱动 + Host 栈 + MSC 类），未开启时整体不编
-ifneq ($(CONFIG_APP_USB_HOST),y)
-EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/usb/|/usbHost/
-else
-# usbh_msc_fatfs.c 的 disk_* 与 User/app/fatfs/diskio.c 冲突，USB 盘的
-# FatFs 底层由 diskio.c 的 CONFIG_APP_USB_HOST 分支提供，故排除该文件
-# usb_dcd*.c 是 device mode 专用；usb_otg.c 是 OTG 双角色专用（USE_OTG_MODE），host 模式均不编
-EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|usbh_msc_fatfs\.c|usb_dcd\.c|usb_dcd_int\.c|usb_otg\.c
-endif
+# USB Host (OTG_FS + MSC) 是独立固件，只由 demos/usb 编译：
+# platform 的 usb 驱动整目录不编，FatFs 的 usbh_msc_fatfs.c 也不编。
+# usb_cherry 是 demos/usb_dev_cherry 的 device 移植层，产品 APP 不编。
+EXCLUDE_SRC_RE := $(EXCLUDE_SRC_RE)|/usb/|/usbHost/|/usb_cherry/
 
 INCLUDE_PATH += -I $(COMPONENT)/fatfs
 
@@ -163,14 +168,6 @@ C_SRCS += \
 	$(COMPONENT)/fatfs/ff.c \
 	$(PROJECT_DIR)/User/app/fatfs/diskio.c
 endif
-# USB Host 依赖 FatFs（U 盘以 FatFs 卷方式挂载），仅开 USB 时也一并编译
-ifeq ($(CONFIG_APP_USB_HOST),y)
-ifeq ($(CONFIG_APP_FATFS),)
-C_SRCS += \
-	$(COMPONENT)/fatfs/ff.c \
-	$(PROJECT_DIR)/User/app/fatfs/diskio.c
-endif
-endif
 ifeq ($(CONFIG_APP_MULTIBUTTON),y)
 C_SRCS += $(COMPONENT)/multi_button/multi_button.c
 endif
@@ -201,7 +198,7 @@ DTB_BIN        := $(BUILD_DIR)/$(BOARD).dtb
 
 .DEFAULT_GOAL := all
 
-# 无 .config 时用 defconfig（可选功能全关）
+# 无 .config 时用 defconfig（telnet 开，其余可选功能关）
 $(PROJECT_DIR)/.config:
 	@echo "==> creating default .config from defconfig"
 	@cp -f $(PROJECT_DIR)/defconfig $@
@@ -227,8 +224,16 @@ guiconfig:
 
 syncconfig: $(AUTOCONF_H)
 
-# 默认：双槽镜像 + app.bin(APP1 别名)。升级包由仓库根 `make` / `make +web` 生成。
-all: syncconfig dts $(BUILD_DIR)/app1.bin $(BUILD_DIR)/app2.bin $(BUILD_DIR)/$(PROJECT).bin
+# 升级包由仓库根 `make` / `make +web` 生成。单槽不产生 app2.bin。
+ifeq ($(APP_DUAL_SLOT),1)
+APP_BINS := $(BUILD_DIR)/app1.bin $(BUILD_DIR)/app2.bin
+else
+APP_BINS := $(BUILD_DIR)/app1.bin
+endif
+all: syncconfig dts $(APP_SLOT_CFG) $(APP_BINS) $(BUILD_DIR)/$(PROJECT).bin
+ifeq ($(APP_DUAL_SLOT),0)
+	@rm -f $(BUILD_DIR)/app2.bin $(BUILD_DIR)/app2.elf
+endif
 
 # 编译板级 dts → dtb + 固件内置兜底表
 .PHONY: dts
@@ -261,15 +266,15 @@ upg: $(BUILD_DIR)/app1.bin $(BUILD_DIR)/app2.bin
 		echo "WARN: $(GEN_UPG) missing, skip upg.bin"; \
 	fi
 
-$(BUILD_DIR)/app1.elf: $(OBJS)
+$(BUILD_DIR)/app1.elf: $(OBJS) $(APP_SLOT_CFG) $(APP_LDSCRIPT) $(PLATFORM)/boards/$(BOARD)/link_app_sections.ld
 	@mkdir -p $(BUILD_DIR)
-	@echo "LD  $@ (APP1 @ 0x08008000)"
-	$(Q)$(LD) $(CFLAGS) $(INCLUDE_PATH) $^ $(LDFLAGS_APP1) -o $@
+	@echo "LD  $@ ($(APP_LDSCRIPT))"
+	$(Q)$(LD) $(CFLAGS) $(LTO_CFLAGS) $(INCLUDE_PATH) $(OBJS) $(LDFLAGS_APP1) -o $@
 
-$(BUILD_DIR)/app2.elf: $(OBJS)
+$(BUILD_DIR)/app2.elf: $(OBJS) $(PLATFORM)/boards/$(BOARD)/link_app2.ld $(PLATFORM)/boards/$(BOARD)/link_app_sections.ld
 	@mkdir -p $(BUILD_DIR)
 	@echo "LD  $@ (APP2 @ 0x08060000)"
-	$(Q)$(LD) $(CFLAGS) $(INCLUDE_PATH) $^ $(LDFLAGS_APP2) -o $@
+	$(Q)$(LD) $(CFLAGS) $(LTO_CFLAGS) $(INCLUDE_PATH) $(OBJS) $(LDFLAGS_APP2) -o $@
 
 $(BUILD_DIR)/app1.bin: $(BUILD_DIR)/app1.elf
 	@echo "BIN $@"
@@ -295,10 +300,14 @@ $(OBJ_DIR)/component/cJSON/cJSON.o: CFLAGS += -Wno-misleading-indentation
 $(OBJ_DIR)/component/shell/%.o: CFLAGS += -Wno-unused-parameter -Wno-unused-variable
 
 # 编译 C 文件（依赖 autoconf），产物在 build/obj/<相对仓库根>
-$(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.c $(AUTOCONF_H)
+# -MMD：头文件改了必须重编。分区号枚举变过一次，旧 fs.o 仍按序号 6 读，
+# 那一格已经是 config，网页写在序号 5 的 web 里，httpd 永远落到保底页。
+$(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.c $(AUTOCONF_H) $(APP_SLOT_CFG)
 	@mkdir -p $(dir $@)
 	@echo "CC  $<"
-	$(Q)$(CC) $(CFLAGS) $(INCLUDE_PATH) -c $< -o $@
+	$(Q)$(CC) $(CFLAGS) $(LTO_CFLAGS) $(INCLUDE_PATH) -MMD -MP -c $< -o $@
+
+-include $(C_OBJS:.o=.d)
 
 # 编译汇编文件
 $(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.s

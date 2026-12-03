@@ -7,8 +7,10 @@
 PROJ    := $(abspath .)
 DIST    := dist
 BOARD   ?= f407zg
+include $(PROJ)/platform/boards/$(BOARD)/app_slot.mk
+.DEFAULT_GOAL := all
 
-.PHONY: all boot loader app tools upg web +web dtb size size-boot size-loader size-app size-syms size-all demo-lcd demo-digit clean help
+.PHONY: all boot loader app tools upg web +web dtb size size-boot size-loader size-app size-syms size-all demo-lcd demo-digit demo-lowpower demo-usb demo-usbdev clean help
 
 all: boot loader app tools upg
 
@@ -19,6 +21,9 @@ help:
 	@echo "make dtb      只重新生成 dist/<board>.dtb（改分区表后烧 dtb 用）"
 	@echo "make demo-lcd 编 LCD 演示固件 -> dist/lcd_demo.bin（独立固件，烧到 APP1）"
 	@echo "make demo-digit 编手写数字演示 -> dist/digit_demo.bin（独立固件，烧到 APP1）"
+	@echo "make demo-lowpower 编低功耗演示 -> dist/lowpower_demo.bin（独立固件，烧到 APP1）"
+	@echo "make demo-usb 编 USB Host (U盘) 演示 -> dist/usb_demo.bin（独立固件，烧到 APP1）"
+	@echo "make demo-usbdev 编 CherryUSB device (CDC+MSC) 演示 -> dist/usb_dev_cherry.bin（独立固件）"
 	@echo "make size     固件静态占用报告（内存区/段/按文件，类似 idf.py size）"
 	@echo "make size-syms 按函数/变量列出最占地方的（SYMS=40 可调）"
 	@echo "make size-all 一次看 boot + loader + app 三个镜像"
@@ -46,7 +51,7 @@ app:
 	@mkdir -p $(DIST)
 	@cp -f app/build/app.bin $(DIST)/app.bin
 	@cp -f app/build/app1.bin $(DIST)/app1.bin
-	@cp -f app/build/app2.bin $(DIST)/app2.bin
+	@if [ -f app/build/app2.bin ]; then cp -f app/build/app2.bin $(DIST)/app2.bin; else rm -f $(DIST)/app2.bin; fi
 	@cp -f app/build/$(BOARD).dtb $(DIST)/$(BOARD).dtb
 	@echo "APP $(DIST)/app.bin"
 	@echo "DTB $(DIST)/$(BOARD).dtb   (烧 dtb: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/$(BOARD).dtb)"
@@ -77,13 +82,13 @@ size: size-app
 
 size-app: app
 	@python3 "$(PROJ)/$(SIZE_TOOL)" app/build/app1.elf \
-		--ld platform/boards/$(BOARD)/link_app1.ld \
+		--ld $(APP_LDSCRIPT) \
 		--map app/build/app1.map --top $(TOP) --root "$(PROJ)"
 
 # 只看单个函数/变量谁最占地方
 size-syms: app
 	@python3 "$(PROJ)/$(SIZE_TOOL)" app/build/app1.elf \
-		--ld platform/boards/$(BOARD)/link_app1.ld \
+		--ld $(APP_LDSCRIPT) \
 		--syms $(SYMS) --root "$(PROJ)"
 
 size-boot: boot
@@ -117,6 +122,38 @@ demo-digit:
 	@cp -f demos/digit/build/digit_demo.bin $(DIST)/digit_demo.bin
 	@echo "DEMO $(DIST)/digit_demo.bin ($$(wc -c < demos/digit/build/digit_demo.bin) bytes)"
 	@echo "烧录: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/digit_demo.bin"
+	@echo "恢复: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/upg.bin"
+
+demo-lowpower:
+	$(MAKE) -C demos/lowpower
+	@mkdir -p $(DIST)
+	@cp -f demos/lowpower/build/lowpower_demo.bin $(DIST)/lowpower_demo.bin
+	@echo "DEMO $(DIST)/lowpower_demo.bin ($$(wc -c < demos/lowpower/build/lowpower_demo.bin) bytes)"
+	@echo "烧录: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/lowpower_demo.bin"
+	@echo "恢复: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/upg.bin"
+
+# ---------------------------------------------------------------------------
+# USB Host 演示固件：OTG_FS + MSC，U 盘挂成 FatFs 卷 "0:"。
+# 独立二进制，不带网络/HTTP/OTA；烧到 APP1 会顶替产品固件。
+# ---------------------------------------------------------------------------
+demo-usb:
+	$(MAKE) -C demos/usb
+	@mkdir -p $(DIST)
+	@cp -f demos/usb/build/usb_demo.bin $(DIST)/usb_demo.bin
+	@echo "DEMO $(DIST)/usb_demo.bin ($$(wc -c < demos/usb/build/usb_demo.bin) bytes)"
+	@echo "烧录: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/usb_demo.bin"
+	@echo "恢复: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/upg.bin"
+
+# ---------------------------------------------------------------------------
+# CherryUSB device 演示固件：CDC ACM + MSC(RAM 盘)，Micro-USB(PA11/PA12)。
+# 独立二进制，不带网络/HTTP/OTA；烧到 APP1 会顶替产品固件。
+# ---------------------------------------------------------------------------
+demo-usbdev:
+	$(MAKE) -C demos/usb_dev_cherry
+	@mkdir -p $(DIST)
+	@cp -f demos/usb_dev_cherry/build/usb_dev_cherry.bin $(DIST)/usb_dev_cherry.bin
+	@echo "DEMO $(DIST)/usb_dev_cherry.bin ($$(wc -c < demos/usb_dev_cherry/build/usb_dev_cherry.bin) bytes)"
+	@echo "烧录: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/usb_dev_cherry.bin"
 	@echo "恢复: ./tools/xfer/xfer /dev/ttyUSB0 $(DIST)/upg.bin"
 
 upg: loader app

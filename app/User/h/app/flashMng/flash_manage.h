@@ -32,9 +32,8 @@ typedef struct storageCtrl STORAGE_CTRL_T, *STORAGE_CTRL_PTR;
 /* SPI分区 */
 typedef enum {
     PART_LOADER,    /* loader 主区（0x000000，64K） */
-    PART_LOADER_BK, /* 闲置备份分区（0x010000，64K；布局保留，boot 不再读） */
-    PART_APP1,    
-    PART_APP2,      
+    PART_LOADER_BK, /* 备份（0x010000，64K）。主份校验失败时 boot 读这里 */
+    PART_APP,       /* 网页升级暂存。一次只放一份镜像，0x020000 起 1MB */
     PART_OTA,      
     PART_LOG,       
     PART_WEB,       
@@ -47,7 +46,7 @@ typedef enum {
 /* 分区布局版本。必须与 f407zg.dts 里 partitions 节点的 layout 属性一致。
  * dts_apply_partitions() 发现版本不符时拒绝旧 dtb，改用固件内置表，
  * 防止"新固件 + 旧分区表"把 OTA 镜像写到 media 区里。 */
-#define SPI_LAYOUT_VERSION  2u
+#define SPI_LAYOUT_VERSION  3u
 
 
 /* 内部flash分区 */

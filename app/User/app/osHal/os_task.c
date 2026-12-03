@@ -2,12 +2,67 @@
  * @file    :  os_task.c
  * @brief   :  FreeRTOS 后端实现（仅此文件及 os_hooks.c 应直接 include FreeRTOS）
  ***************************************************************/
+#include <string.h>
 #include "os_task.h"
 #include "hal_cpu.h"
 #include "os_debug.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+
+/* 任务创建时登记栈大小（FreeRTOS 的 TaskStatus_t 只给剩余水位，不给总大小）。
+ * 所有任务（应用任务、lwIP 的 sys_thread_new）都经过 os_task_spawn，够用。 */
+#define OS_TASK_STACK_REG_MAX   32
+
+typedef struct {
+    os_task_handle handle;
+    uint16_t stack_words;
+} os_task_stack_reg_t;
+
+static os_task_stack_reg_t s_stack_reg[OS_TASK_STACK_REG_MAX];
+
+static void os_task_stack_register(os_task_handle handle, uint16_t stack_words)
+{
+    int i;
+
+    if (handle == NULL || stack_words == 0U) {
+        return;
+    }
+    for (i = 0; i < OS_TASK_STACK_REG_MAX; i++) {
+        if (s_stack_reg[i].handle == handle) {
+            s_stack_reg[i].stack_words = stack_words;
+            return;
+        }
+    }
+    for (i = 0; i < OS_TASK_STACK_REG_MAX; i++) {
+        if (s_stack_reg[i].handle == NULL) {
+            s_stack_reg[i].handle = handle;
+            s_stack_reg[i].stack_words = stack_words;
+            return;
+        }
+    }
+}
+
+static uint16_t os_task_stack_words_for(TaskHandle_t handle, const char *name)
+{
+    int i;
+
+    for (i = 0; i < OS_TASK_STACK_REG_MAX; i++) {
+        if (s_stack_reg[i].handle == (os_task_handle)handle) {
+            return s_stack_reg[i].stack_words;
+        }
+    }
+    /* 内核自己创建的任务没有经过 os_task_spawn */
+    if (name != NULL) {
+        if (strcmp(name, "IDLE") == 0) {
+            return (uint16_t)configMINIMAL_STACK_SIZE;
+        }
+        if (strcmp(name, "Tmr Svc") == 0) {
+            return (uint16_t)configTIMER_TASK_STACK_DEPTH;
+        }
+    }
+    return 0;
+}
 
 os_task_handle os_task_spawn(const char *name, os_task_fn_t fn, void *arg,
                              uint16_t stack_words, uint8_t prio)
@@ -16,6 +71,7 @@ os_task_handle os_task_spawn(const char *name, os_task_fn_t fn, void *arg,
     if (xTaskCreate((TaskFunction_t)fn, name, stack_words, arg, prio, &handle) != pdPASS) {
         return NULL;
     }
+    os_task_stack_register((os_task_handle)handle, stack_words);
     return (os_task_handle)handle;
 }
 
@@ -174,6 +230,131 @@ uint8_t os_cpu_usage(void)
     return cur_pct;
 }
 
+/* ------------------------------------------------------------------ */
+/* 网页“任务检测”：每个任务的 CPU 占用 + 栈使用率                      */
+/* ------------------------------------------------------------------ */
+#define OS_TASK_CPU_PREV_MAX    32
+
+typedef struct {
+    TaskHandle_t handle;
+    configRUN_TIME_COUNTER_TYPE counter;
+    char name[configMAX_TASK_NAME_LEN];
+} os_task_cpu_prev_t;
+
+int os_task_stats(os_task_stat_t *out, int max)
+{
+    TaskStatus_t *status;
+    UBaseType_t num_tasks;
+    UBaseType_t i;
+    configRUN_TIME_COUNTER_TYPE total = 0;
+    static os_task_cpu_prev_t s_prev[OS_TASK_CPU_PREV_MAX];
+    static configRUN_TIME_COUNTER_TYPE s_prev_total;
+    static uint8_t s_armed;
+    uint32_t d_total;
+    int out_n = 0;
+
+    if (out == NULL || max <= 0) {
+        return 0;
+    }
+
+    num_tasks = uxTaskGetNumberOfTasks();
+    if (num_tasks == 0U) {
+        return 0;
+    }
+
+    /* uxArraySize 必须 >= 当前任务数，否则直接返回 0 */
+    status = (TaskStatus_t *)pvPortMalloc((size_t)num_tasks * sizeof(TaskStatus_t));
+    if (status == NULL) {
+        return 0;
+    }
+
+    num_tasks = uxTaskGetSystemState(status, num_tasks, &total);
+
+    /* 无符号减法：时间基 119 小时回绕也不会算错 */
+    d_total = (uint32_t)(total - s_prev_total);
+
+    for (i = 0; i < num_tasks && out_n < max; i++) {
+        TaskStatus_t *ts = &status[i];
+        os_task_stat_t *st = &out[out_n];
+        uint32_t task_cnt = (uint32_t)ts->ulRunTimeCounter;
+        uint32_t pct = 0;
+        uint16_t stack_words;
+        int slot = -1;
+        int have_prev = 0;
+        int p;
+
+        memset(st, 0, sizeof(*st));
+        if (ts->pcTaskName != NULL) {
+            strncpy(st->name, ts->pcTaskName, sizeof(st->name) - 1U);
+        }
+        st->prio = (uint8_t)ts->uxCurrentPriority;
+
+        /* 找上次采样：handle 相同且名字相同才算同一个任务（防止句柄复用） */
+        for (p = 0; p < OS_TASK_CPU_PREV_MAX; p++) {
+            if (s_prev[p].handle == ts->xHandle) {
+                slot = p;
+                break;
+            }
+        }
+        if (slot >= 0 &&
+            strncmp(s_prev[slot].name, st->name, configMAX_TASK_NAME_LEN) == 0) {
+            have_prev = 1;
+        }
+
+        if (have_prev && s_armed && d_total > 0U) {
+            /* 本窗口增量 */
+            uint32_t d_task = task_cnt - (uint32_t)s_prev[slot].counter;
+            pct = (uint32_t)(((uint64_t)d_task * 100U) / (uint64_t)d_total);
+        } else if ((uint32_t)total > 0U) {
+            /* 首次调用 / 新任务 / 窗口内无新增刻度：用开机累计平均 */
+            pct = (uint32_t)(((uint64_t)task_cnt * 100U) / (uint64_t)(uint32_t)total);
+        }
+        if (pct > 100U) {
+            pct = 100U;
+        }
+        st->cpu_pct = (uint8_t)pct;
+
+        if (slot < 0) {
+            for (p = 0; p < OS_TASK_CPU_PREV_MAX; p++) {
+                if (s_prev[p].handle == NULL) {
+                    slot = p;
+                    break;
+                }
+            }
+        }
+        if (slot < 0) {
+            slot = 0;   /* 表满：覆盖第一项，最坏只影响这一次采样 */
+        }
+        s_prev[slot].handle = ts->xHandle;
+        s_prev[slot].counter = ts->ulRunTimeCounter;
+        strncpy(s_prev[slot].name, st->name, configMAX_TASK_NAME_LEN - 1U);
+        s_prev[slot].name[configMAX_TASK_NAME_LEN - 1U] = '\0';
+
+        /* 栈：usStackHighWaterMark 是历史最小剩余，单位是字 */
+        stack_words = os_task_stack_words_for(ts->xHandle, st->name);
+        if (stack_words > 0U) {
+            uint32_t hw = (uint32_t)ts->usStackHighWaterMark;
+            uint32_t used;
+
+            if (hw > stack_words) {
+                hw = stack_words;
+            }
+            used = (uint32_t)stack_words - hw;
+            st->stack_size = (uint16_t)(stack_words * (uint16_t)sizeof(StackType_t));
+            st->stack_used = (uint16_t)(used * (uint32_t)sizeof(StackType_t));
+            st->stack_pct = (uint8_t)((used * 100U) / stack_words);
+        }
+
+        out_n++;
+    }
+
+    vPortFree(status);
+
+    s_prev_total = total;
+    s_armed = 1;
+    return out_n;
+}
+
 os_queue_t os_queue_create(uint32_t length, uint32_t item_size)
 {
     return (os_queue_t)xQueueCreate((UBaseType_t)length, (UBaseType_t)item_size);
@@ -200,6 +381,20 @@ os_status_t os_queue_recv(os_queue_t queue, void *item, uint32_t timeout_ms)
 size_t os_heap_free(void)
 {
     return (size_t)xPortGetFreeHeapSize();
+}
+
+size_t os_heap_largest(void)
+{
+    HeapStats_t stats;
+    size_t largest;
+
+    vPortGetHeapStats(&stats);
+    largest = stats.xSizeOfLargestFreeBlockInBytes;
+    /* 块头占在这块里面，调用方拿到的是能交给 os_malloc 的长度 */
+    if (largest > 32U) {
+        return largest - 32U;
+    }
+    return 0;
 }
 
 size_t os_heap_min_free(void)

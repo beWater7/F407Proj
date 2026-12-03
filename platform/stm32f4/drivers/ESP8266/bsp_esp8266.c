@@ -512,6 +512,74 @@ bool ESP8266_get_cmd_reply ( char * cmd, char * reply1, uint32 len, u32 waittime
 //	while ( ! ESP8266_Cmd ( "AT", "OK", NULL, 200 ) ) ESP8266_Rst ();  	
 
 //}
+void ESP8266_SetBaud(uint32_t baud)
+{
+    USART_InitTypeDef u;
+
+    u.USART_BaudRate = baud;
+    u.USART_WordLength = USART_WordLength_8b;
+    u.USART_StopBits = USART_StopBits_1;
+    u.USART_Parity = USART_Parity_No;
+    u.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    u.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
+    USART_Init(macESP8266_USARTx, &u);
+    (void)macESP8266_USARTx->SR;
+    (void)macESP8266_USARTx->DR;
+}
+
+/* 有些模块/AT 固件默认不是 115200。依次探测常见波特率，
+ * 成功一次就固定下来；全失败返回 false。 */
+bool ESP8266_AtProbe(void)
+{
+    int i;
+
+    /* 这个模块之前就是在 115200 连上的。启动/入网期间会主动吐
+     * "WIFI GOT IP"/"WIFI CONNECTED"，不要因为没先看到 OK 就切波特率。 */
+    ESP8266_SetBaud(115200U);
+    os_sleep_ms(1500);
+    ESP8266_ExitUnvarnishSend();   /* 若上次停在透传模式，先退出 */
+
+    for (i = 0; i < 6; i++) {
+        const char *buf;
+
+        if (i) {
+            os_sleep_ms(800);
+        }
+        (void)ESP8266_Cmd("AT", "OK", NULL, 1200);
+        buf = strEsp8266_Fram_Record.Data_RX_BUF;
+        if (buf[0] != '\0' &&
+            (strstr(buf, "OK") || strstr(buf, "WIFI") ||
+             strstr(buf, "ready") || strstr(buf, "AT"))) {
+            LOGI(LOG_MOD_ESP8266, "AT ok #%d: %s\r\n", i, buf);
+            return true;
+        }
+        /* 诊断期保留：无应答时看 len/buf */
+    }
+
+    /* 115200 无应答时再扫一次冷门波特率；找到就留在该波特率。 */
+    {
+        static const uint32_t alt[] = { 74880U, 19200U, 230400U, 9600U, 57600U, 38400U };
+        unsigned a;
+        for (a = 0; a < sizeof(alt) / sizeof(alt[0]); a++) {
+            const char *buf;
+            ESP8266_SetBaud(alt[a]);
+            os_sleep_ms(500);
+            (void)ESP8266_Cmd("AT", "OK", NULL, 1200);
+            buf = strEsp8266_Fram_Record.Data_RX_BUF;
+            if (buf[0] != '\0' &&
+                (strstr(buf, "OK") || strstr(buf, "WIFI") ||
+                 strstr(buf, "ready") || strstr(buf, "AT"))) {
+                LOGI(LOG_MOD_ESP8266, "AT ok at alt %lu baud: %s\r\n",
+                     (unsigned long)alt[a], buf);
+                return true;
+            }
+            /* 诊断期保留 */
+        }
+    }
+    ESP8266_SetBaud(115200U);
+    return false;
+}
+
 bool ESP8266_AT_Test ( void )
 {
 	char count=0;
@@ -600,24 +668,394 @@ static int esp8266_at_escape(char *dst, size_t dstsz, const char *src)
 
 bool ESP8266_JoinAP ( char * pSSID, char * pPassWord )
 {
-	char cCmd [160] = {0};
-	char ssid_esc[ESP8266_SSID_MAX * 2 + 1];
-	char psk_esc[ESP8266_PSK_MAX * 2 + 1];
+    char err[32];
+    return ESP8266_JoinAPEx(pSSID, pPassWord, true, err, sizeof(err));
+}
 
-	CUSTOM_ASSERT(!pSSID || !pPassWord, return false);
-	if (esp8266_at_escape(ssid_esc, sizeof(ssid_esc), pSSID) != 0) {
-		return false;
-	}
-	if (esp8266_at_escape(psk_esc, sizeof(psk_esc), pPassWord) != 0) {
-		return false;
-	}
-	if (snprintf_s(cCmd, sizeof(cCmd), sizeof(cCmd) - 1,
-	               "AT+CWJAP=\"%s\",\"%s\"", ssid_esc, psk_esc) < 0) {
-		return false;
-	}
+/* ==================== 静态 IP / 状态缓存 ==================== */
+static esp8266_ip_cfg_t s_ip_cfg;
+static esp8266_status_t s_status;
+static uint8_t s_ip_cfg_dirty;
+static uint8_t s_ip_cfg_loaded;
+static os_mutex_t s_cfg_lock;
 
-	return ESP8266_Cmd ( cCmd, "WIFI GOT IP", "OK", 15000 );
+static void esp_cfg_lock_init(void)
+{
+    static uint8_t s_cfg_inited;
+    if (!s_cfg_lock) {
+        os_mutex_init(s_cfg_lock);
+    }
+    if (!s_cfg_inited) {
+        s_ip_cfg.dhcp = 1;   /* 默认 DHCP，避免未读到模块配置时被当成静态 0.0.0.0 */
+        s_cfg_inited = 1;
+    }
+}
 
+static void esp_str_copy(char *dst, unsigned n, const char *src)
+{
+    if (!dst || n == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (!src) {
+        return;
+    }
+    while (*src && n > 1) {
+        *dst++ = *src++;
+        n--;
+    }
+    *dst = '\0';
+}
+
+static bool esp_quoted_after(const char *buf, const char *needle,
+                             char *out, unsigned n)
+{
+    const char *p;
+    const char *e;
+    unsigned len;
+
+    if (!buf || !needle || !out || n == 0) {
+        return false;
+    }
+    p = strstr(buf, needle);
+    if (!p) {
+        return false;
+    }
+    p = strchr(p, '"');
+    if (!p) {
+        return false;
+    }
+    p++;
+    e = strchr(p, '"');
+    if (!e) {
+        return false;
+    }
+    len = (unsigned)(e - p);
+    if (len >= n) {
+        len = n - 1;
+    }
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return true;
+}
+
+static bool esp_parse_cwjap(const char *buf, int *ch, int *rssi)
+{
+    const char *p = strstr(buf, "+CWJAP:");
+    const char *last;
+    const char *prev;
+
+    if (!p) {
+        return false;
+    }
+    p = strchr(p, ':');
+    if (!p) {
+        return false;
+    }
+    p++;
+    last = strrchr(p, ',');
+    if (!last) {
+        return false;
+    }
+    prev = last;
+    while (prev > p && *(prev - 1) != ',') {
+        prev--;
+    }
+    if (ch) {
+        *ch = atoi(prev);
+    }
+    if (rssi) {
+        *rssi = atoi(last + 1);
+    }
+    return true;
+}
+
+static void esp_parse_dhcp(const char *buf, uint8_t *dhcp)
+{
+    const char *p = strstr(buf, "+CWDHCP:");
+    const char *comma;
+    if (!p) {
+        return;
+    }
+    comma = strchr(p, ',');
+    if (!comma) {
+        return;
+    }
+    if (dhcp) {
+        *dhcp = (atoi(comma + 1) != 0) ? 1U : 0U;
+    }
+}
+
+static void esp_copy_version(const char *src, char *dst, unsigned n)
+{
+    unsigned o = 0;
+
+    if (!dst || n == 0) {
+        return;
+    }
+    while (src && *src && o + 1U < n) {
+        char c = *src++;
+        if (c == '\r' || c == '\n') {
+            if (o > 0 && dst[o - 1U] != ' ') {
+                dst[o++] = ' ';
+            }
+        } else if (c >= 32 && c < 127) {
+            dst[o++] = c;
+        }
+    }
+    while (o > 0 && dst[o - 1U] == ' ') {
+        o--;
+    }
+    dst[o] = '\0';
+}
+
+void ESP8266_SetIpConfig(const esp8266_ip_cfg_t *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    s_ip_cfg = *cfg;
+    s_ip_cfg_dirty = 1;
+    s_ip_cfg_loaded = 1;
+    os_mutex_unlock(s_cfg_lock);
+}
+
+void ESP8266_GetIpConfig(esp8266_ip_cfg_t *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    *cfg = s_ip_cfg;
+    os_mutex_unlock(s_cfg_lock);
+}
+
+uint8_t ESP8266_IpConfigLoaded(void)
+{
+    uint8_t v;
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    v = s_ip_cfg_loaded;
+    os_mutex_unlock(s_cfg_lock);
+    return v;
+}
+
+uint8_t ESP8266_TakeIpConfigDirty(void)
+{
+    uint8_t v;
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    v = s_ip_cfg_dirty;
+    s_ip_cfg_dirty = 0;
+    os_mutex_unlock(s_cfg_lock);
+    return v;
+}
+
+void ESP8266_GetStatus(esp8266_status_t *st)
+{
+    if (!st) {
+        return;
+    }
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    *st = s_status;
+    os_mutex_unlock(s_cfg_lock);
+}
+
+bool ESP8266_SetDhcp(bool enable)
+{
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "AT+CWDHCP=%d,1", enable ? 1 : 0);
+    return ESP8266_Cmd(cmd, "OK", NULL, 1500);
+}
+
+bool ESP8266_ApplyStaticIp(const char *ip, const char *gw, const char *mask,
+                           const char *dns, bool save)
+{
+    char cmd[160];
+
+    if (!ip || !ip[0] || !gw || !gw[0] || !mask || !mask[0]) {
+        return false;
+    }
+    if (!ESP8266_SetDhcp(false)) {
+        return false;
+    }
+    snprintf(cmd, sizeof(cmd), "AT+CIPSTA_CUR=\"%s\",\"%s\",\"%s\"", ip, gw, mask);
+    if (!ESP8266_Cmd(cmd, "OK", NULL, 1500)) {
+        return false;
+    }
+    if (dns && dns[0]) {
+        snprintf(cmd, sizeof(cmd), "AT+CIPDNS_CUR=1,\"%s\"", dns);
+        (void)ESP8266_Cmd(cmd, "OK", NULL, 1000);
+    }
+    if (save) {
+        (void)ESP8266_Cmd("AT+CWDHCP_DEF=0,1", "OK", NULL, 1500);
+        snprintf(cmd, sizeof(cmd), "AT+CIPSTA_DEF=\"%s\",\"%s\",\"%s\"", ip, gw, mask);
+        (void)ESP8266_Cmd(cmd, "OK", NULL, 1500);
+        if (dns && dns[0]) {
+            snprintf(cmd, sizeof(cmd), "AT+CIPDNS_DEF=1,\"%s\"", dns);
+            (void)ESP8266_Cmd(cmd, "OK", NULL, 1000);
+        }
+    }
+    return true;
+}
+
+bool ESP8266_LoadIpConfig(void)
+{
+    esp8266_ip_cfg_t cfg;
+    const char *buf;
+    bool ok = false;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dhcp = 1;
+    if (ESP8266_Cmd("AT+CWDHCP?", "OK", NULL, 800)) {
+        buf = strEsp8266_Fram_Record.Data_RX_BUF;
+        esp_parse_dhcp(buf, &cfg.dhcp);
+        ok = true;
+    }
+    if (!cfg.dhcp && ESP8266_Cmd("AT+CIPSTA?", "OK", NULL, 1200)) {
+        buf = strEsp8266_Fram_Record.Data_RX_BUF;
+        if (!esp_quoted_after(buf, "CIPSTA:ip:", cfg.ip, sizeof(cfg.ip))) {
+            (void)esp_quoted_after(buf, "+CIPSTA:", cfg.ip, sizeof(cfg.ip));
+        }
+        (void)esp_quoted_after(buf, "CIPSTA:gateway:", cfg.gw, sizeof(cfg.gw));
+        (void)esp_quoted_after(buf, "CIPSTA:netmask:", cfg.mask, sizeof(cfg.mask));
+    }
+    if (!ok) {
+        return false;   /* 模块忙/无应答：保留现有配置，下次重试 */
+    }
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    s_ip_cfg = cfg;
+    s_ip_cfg_dirty = 0;
+    s_ip_cfg_loaded = 1;
+    os_mutex_unlock(s_cfg_lock);
+    return true;
+}
+
+void ESP8266_SetIpConfigRaw(unsigned char dhcp,
+                            const char *ip, const char *gw,
+                            const char *mask, const char *dns)
+{
+    esp8266_ip_cfg_t cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dhcp = dhcp ? 1U : 0U;
+    esp_str_copy(cfg.ip, sizeof(cfg.ip), ip);
+    esp_str_copy(cfg.gw, sizeof(cfg.gw), gw);
+    esp_str_copy(cfg.mask, sizeof(cfg.mask), mask);
+    esp_str_copy(cfg.dns, sizeof(cfg.dns), dns);
+    ESP8266_SetIpConfig(&cfg);
+}
+
+void ESP8266_GetStatusRaw(int *rssi, int *channel,
+                          char *ip, unsigned ip_len,
+                          char *gw, unsigned gw_len,
+                          char *mask, unsigned mask_len,
+                          char *version, unsigned version_len,
+                          unsigned char *dhcp)
+{
+    esp8266_status_t st;
+
+    ESP8266_GetStatus(&st);
+    if (rssi) *rssi = st.rssi;
+    if (channel) *channel = st.channel;
+    if (ip) esp_str_copy(ip, ip_len, st.ip);
+    if (gw) esp_str_copy(gw, gw_len, st.gw);
+    if (mask) esp_str_copy(mask, mask_len, st.mask);
+    if (version) esp_str_copy(version, version_len, st.version);
+    if (dhcp) *dhcp = st.dhcp;
+}
+
+void ESP8266_QueryStatus(void)
+{
+    esp8266_status_t st;
+    const char *buf;
+
+    memset(&st, 0, sizeof(st));
+    st.rssi = 0;
+    st.channel = 0;
+
+    if (ESP8266_Cmd("AT+CWJAP?", "OK", NULL, 1200)) {
+        buf = strEsp8266_Fram_Record.Data_RX_BUF;
+        (void)esp_parse_cwjap(buf, &st.channel, &st.rssi);
+    }
+    if (ESP8266_Cmd("AT+CIPSTA?", "OK", NULL, 1200)) {
+        buf = strEsp8266_Fram_Record.Data_RX_BUF;
+        if (!esp_quoted_after(buf, "CIPSTA:ip:", st.ip, sizeof(st.ip))) {
+            (void)esp_quoted_after(buf, "+CIPSTA:", st.ip, sizeof(st.ip));
+        }
+        (void)esp_quoted_after(buf, "CIPSTA:gateway:", st.gw, sizeof(st.gw));
+        (void)esp_quoted_after(buf, "CIPSTA:netmask:", st.mask, sizeof(st.mask));
+    }
+    if (ESP8266_Cmd("AT+CWDHCP?", "OK", NULL, 800)) {
+        esp_parse_dhcp(strEsp8266_Fram_Record.Data_RX_BUF, &st.dhcp);
+    }
+    if (ESP8266_Cmd("AT+GMR", "OK", NULL, 1200)) {
+        esp_copy_version(strEsp8266_Fram_Record.Data_RX_BUF, st.version,
+                         sizeof(st.version));
+    }
+
+    esp_cfg_lock_init();
+    os_mutex_lock(s_cfg_lock, OS_WAIT_FOREVER);
+    if (st.version[0] == '\0') {
+        memcpy(st.version, s_status.version, sizeof(st.version));
+    }
+    s_status = st;
+    os_mutex_unlock(s_cfg_lock);
+}
+
+bool ESP8266_JoinAPEx(const char *ssid, const char *psk, bool wait_ip,
+                      char *err, unsigned err_len)
+{
+    char cmd[180];
+    char ssid_esc[ESP8266_SSID_MAX * 2 + 1];
+    char psk_esc[ESP8266_PSK_MAX * 2 + 1];
+    const char *buf;
+    const char *p;
+    bool ok;
+
+    if (err && err_len) {
+        err[0] = '\0';
+    }
+    if (!ssid) {
+        esp_str_copy(err, err_len, "missing ssid");
+        return false;
+    }
+    if (esp8266_at_escape(ssid_esc, sizeof(ssid_esc), ssid) != 0 ||
+        esp8266_at_escape(psk_esc, sizeof(psk_esc), psk ? psk : "") != 0) {
+        esp_str_copy(err, err_len, "ssid/password too long");
+        return false;
+    }
+    snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ssid_esc, psk_esc);
+    ok = ESP8266_Cmd(cmd,
+                     wait_ip ? "WIFI GOT IP" : "OK",
+                     wait_ip ? NULL : "WIFI GOT IP",
+                     20000);
+    if (ok) {
+        return true;
+    }
+
+    buf = strEsp8266_Fram_Record.Data_RX_BUF;
+    p = strstr(buf, "+CWJAP:");
+    if (p) {
+        int code = atoi(p + 7);
+        switch (code) {
+        case 1:  esp_str_copy(err, err_len, "join timeout"); break;
+        case 2:  esp_str_copy(err, err_len, "wrong password"); break;
+        case 3:  esp_str_copy(err, err_len, "AP not found (2.4G only)"); break;
+        case 4:  esp_str_copy(err, err_len, "connect failed"); break;
+        default: esp_str_copy(err, err_len, "join failed"); break;
+        }
+    } else if (strstr(buf, "FAIL")) {
+        esp_str_copy(err, err_len, "join failed");
+    } else {
+        esp_str_copy(err, err_len, "join timeout");
+    }
+    return false;
 }
 
 bool ESP8266_leave_AP ( void )
@@ -942,12 +1380,10 @@ bool ESP8266_UnvarnishSend ( void )
  */
 void ESP8266_ExitUnvarnishSend ( void )
 {
-	Delay_ms ( 1000 );
-	
+	/* 透传退出要求：前后都有 >=1s 静默，+++ 不能带 CRLF */
+	Delay_ms ( 1200 );
 	macESP8266_Usart ( "+++" );
-	
-	Delay_ms ( 500 ); 
-	
+	Delay_ms ( 1200 );
 }
 
 

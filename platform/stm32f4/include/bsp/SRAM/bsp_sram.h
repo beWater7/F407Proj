@@ -201,6 +201,15 @@
 #define FSMC_CS_GPIO_PIN         GPIO_Pin_12
 #define FSMC_CS_GPIO_PinSource   GPIO_PinSource12
 
+/* LCD CS# (PG10 / FSMC_NE3). The product firmware does not use the LCD,
+ * but the panel shares D0..D15 / NOE / NWE with the PSRAM and is selected
+ * only by CS. A floating CS lets the panel drive/load the bus during PSRAM
+ * reads. FSMC_SRAM_Init() drives it high (deselected). demos/lcd reconfigures
+ * the pin as FSMC_NE3 later in LCD_Init(). */
+#define LCD_CS_IDLE_GPIO_PORT    GPIOG
+#define LCD_CS_IDLE_GPIO_CLK     RCC_AHB1Periph_GPIOG
+#define LCD_CS_IDLE_GPIO_PIN     GPIO_Pin_10
+
 /*WEдʹ��*/
 #define FSMC_WE_GPIO_PORT        GPIOD
 #define FSMC_WE_GPIO_CLK         RCC_AHB1Periph_GPIOD

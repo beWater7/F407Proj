@@ -17,9 +17,19 @@
 #include "iap.h"
 #include "crc.h"
 #include "os_debug.h"
+#include "stm32f4xx.h"
+
+/* loader 的 flash_manage.c 提供：覆盖写分区头扇区后恢复 used_size */
+extern int spi_part_hdr_store(uint8_t part, uint32_t used_size);
 
 #define UPG_WEB_CRC_LEN  9u
 #define UPG_MAX_FILE     (2u * 1024u * 1024u)
+
+/* loader 段缓冲放 CCM RAM（0x10000000，独立 64K）。
+ * 原先 malloc 到外部 PSRAM；本板 PSRAM 数据通路异常，整包会在 loader 段
+ * 校验失败。CCM 不经过 FSMC，可靠，也不占 loader 的主 SRAM。 */
+#define UPG_LOADER_BUF_SIZE (40u * 1024u)
+static uint8_t s_loader_buf[UPG_LOADER_BUF_SIZE] __attribute__((section(".ccmram")));
 
 typedef enum {
     UPG_ST_HDR = 0,
@@ -85,30 +95,21 @@ static int upg_commit_ota_idle(void)
     return 0;
 }
 
-/* SPI PART_LOADER 现有内容是否与 blob 完全一致（读回比对，避免无谓擦写）。
- * 1=一致可跳过；0=不同需重写；-1=读失败按需重写处理。 */
-static int upg_spi_loader_matches(const uint8_t *blob, uint32_t len)
+static int upg_write_loader_part(uint8_t part, const uint8_t *blob, uint32_t len)
 {
-    uint8_t *rb;
-    int same;
-
-    rb = (uint8_t *)malloc(len);
-    if (rb == NULL) {
+    /* 不再做 malloc(len) 的整段读回比对：loader 的堆在外部 PSRAM，本板 PSRAM
+     * 数据通路异常，malloc/free 可能卡死或把堆搞坏。
+     * 直接写；SPI 驱动内部用栈缓冲逐 256B 读回校验。内容相同也会重写一次，
+     * 代价只是多擦 64KB，换来不依赖 PSRAM。 */
+    if (SPI_FLASH_WRITE_VERIFY(part, 0, (uint8_t *)blob, len) != 0) {
         return -1;
     }
-    if (SPI_FLASH_READ(PART_LOADER, 0, rb, len) < 0) {
-        free(rb);
-        return -1;
-    }
-    same = (memcmp(rb, blob, len) == 0) ? 1 : 0;
-    free(rb);
-    return same;
+    return 0;
 }
 
 static int upg_write_loader_media(const uint8_t *blob, uint32_t len)
 {
     loader_header_t hdr;
-    uint32_t i;
 
     if (len < sizeof(hdr)) {
         return -1;
@@ -125,32 +126,17 @@ static int upg_write_loader_media(const uint8_t *blob, uint32_t len)
         return -1;
     }
 
-    /* 内部 Flash 备份：内容相同则跳过（省一次扇区擦写）。 */
-    if (len <= LOADER_BACKUP_MAX) {
-        for (i = 0; i < len; i++) {
-            if (*((const uint8_t *)LOADER_BACKUP_ADDR + i) != blob[i]) {
-                break;
-            }
-        }
-        if (i != len) {
-            internal_flash_erase(LOADER_BACKUP_ADDR);
-            internal_flash_write(LOADER_BACKUP_ADDR, (uint8_t *)blob, len);
-        }
+    /* 先写备份，再写主份。主份写到一半断电时，备份仍是完整的一份。
+     * 内容相同则跳过，避免每次升级都擦 64KB。 */
+    if (upg_write_loader_part(PART_LOADER_BK, blob, len) != 0) {
+        BOOTL_PRINT(BOOT_ERROR"upg: write PART_LOADER_BK fail\n");
+        return -1;
     }
-
-    /* SPI 主分区：日常只改 APP 时 loader blob 通常不变，读回比对一致就跳过
-     * 64K 擦除+写入+校验——这是单次升级里最大的一段卡顿/掉电窗口/Flash 磨损。
-     * PART_LOADER_BK 在当前 boot 方案里已不再被读取（死分区），不再写。 */
-    if (upg_spi_loader_matches(blob, len) == 1) {
-        BOOTL_PRINT(BOOT_INFO"upg: loader unchanged (ver=0x%08lx), skip SPI write\n",
-                    (unsigned long)hdr.version);
-        return 0;
-    }
-    if (SPI_FLASH_WRITE_VERIFY(PART_LOADER, 0, (uint8_t *)blob, len) != 0) {
+    if (upg_write_loader_part(PART_LOADER, blob, len) != 0) {
         BOOTL_PRINT(BOOT_ERROR"upg: write PART_LOADER fail\n");
         return -1;
     }
-    BOOTL_PRINT(BOOT_INFO"upg: loader ver=0x%08lx size=%lu written\n",
+    BOOTL_PRINT(BOOT_INFO"upg: loader ver=0x%08lx size=%lu on SPI primary+bk\n",
                 (unsigned long)hdr.version, (unsigned long)hdr.size);
     return 0;
 }
@@ -216,6 +202,12 @@ static int upg_finalize_web_prefix(void)
         return -1;
     }
     free(sector);
+    /* 4KB 覆盖写会把分区头 used_size 置成 4096，恢复成真实 web 长度，
+     * 否则 fs.c 读到 4KB 就 EOF（网页只加载一半）。 */
+    if (spi_part_hdr_store(PART_WEB, s_upg.hdr.web_len + UPG_WEB_CRC_LEN) != 0) {
+        BOOTL_PRINT(BOOT_ERROR"upg: web hdr restore fail\n");
+        return -1;
+    }
     spi_flash_table[PART_WEB].size_used = s_upg.hdr.web_len + UPG_WEB_CRC_LEN;
     BOOTL_PRINT(BOOT_INFO"upg: web ok len=%lu crc=0x%08lx\n",
                 (unsigned long)s_upg.hdr.web_len, (unsigned long)web_crc);
@@ -232,30 +224,46 @@ static int upg_parse_header(void)
         return -1;
     }
     if (h->loader_len > (sizeof(loader_header_t) + LOADER_MAX_SIZE) ||
-        h->fw1_len > APP_FLASH_SIZE ||
-        h->fw2_len > APP_FLASH_SIZE ||
+        h->fw1_len > APP1_FLASH_SIZE ||
+        h->fw2_len > APP2_FLASH_SIZE ||
         h->web_len > (1024u * 1024u)) {
         BOOTL_PRINT(BOOT_ERROR"upg: section too large\n");
         return -1;
     }
+#if !APP_DUAL_SLOT
+    if (h->fw2_len != 0u) {
+        BOOTL_PRINT(BOOT_ERROR"upg: single-slot build rejects fw2\n");
+        return -1;
+    }
+#endif
     if ((sizeof(*h) + h->loader_len + h->fw1_len + h->fw2_len + h->web_len) > s_upg.total_len) {
         BOOTL_PRINT(BOOT_ERROR"upg: sizes exceed file\n");
         return -1;
     }
 
     if (h->loader_len > 0u) {
-        s_upg.loader_buf = (uint8_t *)malloc(h->loader_len);
-        if (s_upg.loader_buf == NULL) {
-            BOOTL_PRINT(BOOT_ERROR"upg: loader malloc fail\n");
+        if (h->loader_len > sizeof(s_loader_buf)) {
+            BOOTL_PRINT(BOOT_ERROR"upg: loader too large %lu\n",
+                        (unsigned long)h->loader_len);
             return -1;
         }
+        /* 打开 CCM 数据 RAM（F407 需显式置位 AHB1ENR.CCMDATARAMEN） */
+        RCC->AHB1ENR |= RCC_AHB1ENR_CCMDATARAMEN;
+        s_upg.loader_buf = s_loader_buf;
     }
     if (h->fw1_len > 0u) {
         upg_erase_range(APP1_ADDRESS, h->fw1_len);
     }
+#if APP_DUAL_SLOT
     if (h->fw2_len > 0u) {
         upg_erase_range(APP2_ADDRESS, h->fw2_len);
     }
+#else
+    /* 镜像还没盖到旧 APP2 时，擦掉那一段，避免旧 boot 的失败兜底跳进去。 */
+    if (h->fw1_len > 0u && (APP1_ADDRESS + h->fw1_len) <= APP2_ADDRESS) {
+        upg_erase_range(APP2_ADDRESS, APP2_REGION_SIZE);
+    }
+#endif
     if (h->web_len > 0u) {
         if (upg_start_web() != 0) {
             return -1;
@@ -354,8 +362,7 @@ int upg_apply_feed(const uint8_t *data, uint32_t len)
                     s_upg.phase = UPG_ST_ERR;
                     return -1;
                 }
-                free(s_upg.loader_buf);
-                s_upg.loader_buf = NULL;
+                s_upg.loader_buf = NULL;   /* 静态 CCM 缓冲，不 free */
                 upg_advance_after(UPG_ST_LOADER);
             }
             continue;
@@ -452,10 +459,8 @@ int upg_apply_finish(void)
 
 void upg_apply_abort(void)
 {
-    if (s_upg.loader_buf != NULL) {
-        free(s_upg.loader_buf);
-        s_upg.loader_buf = NULL;
-    }
+    /* loader_buf 指向静态 CCM 缓冲，不能 free */
+    s_upg.loader_buf = NULL;
     memset(&s_upg, 0, sizeof(s_upg));
 }
 

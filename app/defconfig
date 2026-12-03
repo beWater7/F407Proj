@@ -1,9 +1,11 @@
-# APP optional features — default: all cut (n)
+# APP optional features. Telnet 默认开；其余按需在 menuconfig 里打开。
 # Restore with: ./scripts/menuconfig.sh
 # CONFIG_APP_ESP8266 is not set
 # CONFIG_APP_DHT11 is not set
 # CONFIG_APP_MULTIBUTTON is not set
 # CONFIG_APP_CAN is not set
-# CONFIG_APP_TELNET is not set
+CONFIG_APP_TELNET=y
 # CONFIG_APP_SNTP is not set
 # CONFIG_APP_FATFS is not set
+CONFIG_APP_DUAL_SLOT=y
+# CONFIG_APP_LTO is not set

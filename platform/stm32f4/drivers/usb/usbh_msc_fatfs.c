@@ -2,6 +2,9 @@
 #include "usb_conf.h"
 
 #include "usbh_msc_core.h"
+#include "usb_hcd.h"
+#include "ff.h"
+#include "diskio.h"
 /*--------------------------------------------------------------------------
 
 Module Private Functions and Variables
@@ -56,7 +59,7 @@ DRESULT disk_read (
                    BYTE drv,			/* Physical drive number (0) */
                    BYTE *buff,			/* Pointer to the data buffer to store read data */
                    DWORD sector,		/* Start sector number (LBA) */
-                   BYTE count			/* Sector count (1..255) */
+                   UINT count			/* Sector count (1..255) */
                      )
 {
   BYTE status = USBH_MSC_OK;
@@ -98,7 +101,7 @@ DRESULT disk_write (
                     BYTE drv,			/* Physical drive number (0) */
                     const BYTE *buff,	/* Pointer to the data to be written */
                     DWORD sector,		/* Start sector number (LBA) */
-                    BYTE count			/* Sector count (1..255) */
+                    UINT count			/* Sector count (1..255) */
                       )
 {
   BYTE status = USBH_MSC_OK;

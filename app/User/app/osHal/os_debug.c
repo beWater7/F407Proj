@@ -4,6 +4,7 @@
 #include "malloc.h"
 #include "hal_uart.h"
 #include "ustdio.h"
+#include "web_term.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -319,8 +320,13 @@ void os_print_buf_flush(void)
 
     /* 直接写 USART，禁止再走 printf：
      * newlib 行缓冲会把 "\nSTM32F407 >" 里提示符卡在 stdout，
-     * 与其它任务打印交错后，serialTerm 里就变成 STM3 / STM32F / 07 > */
+     * 与其它任务打印交错后，serialTerm 里就变成 STM3 / STM32F / 07 >。
+     * 网页终端要的是同一份 printk，不能改掉 telnet 的 __print_hook。 */
     if (byBuffLen > 0) {
+        /* demo 固件不带 web_term.c，弱符号为 NULL，直接跳过 */
+        if (webterm_capture) {
+            webterm_capture(__print_buf__, byBuffLen);
+        }
         hal_uart_write((uint8_t *)__print_buf__, byBuffLen);
     }
 

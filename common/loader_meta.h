@@ -27,12 +27,10 @@
 #define LOADER_RAM_BASE    0x20000000u
 #define LOADER_MAX_SIZE    0x10000u      /* 64KB，超出则 stage0 拒绝加载 */
 
-/* loader 在 SPI 的主分区（需与 flash_manage.h PART_LOADER 一致） */
-#define LOADER_SPI_ACTIVE_BASE  0x000000u  /* PART_LOADER  主 loader */
-
-/* loader 内部 Flash 备份区（专用扇区，boot 在 SPI 损坏时兜底） */
-#define LOADER_BACKUP_ADDR  0x080C0000u
-#define LOADER_BACKUP_MAX   0x10000u
+/* 与 flash_manage.h 的 PART_LOADER / PART_LOADER_BK 一致。
+ * 两份都在 SPI。主份坏了 boot 读备份。内部 Flash 不再留 loader。 */
+#define LOADER_SPI_ACTIVE_BASE  0x000000u
+#define LOADER_SPI_BACKUP_BASE  0x010000u
 
 typedef struct {
     uint32_t magic;    /* LOADER_HDR_MAGIC */

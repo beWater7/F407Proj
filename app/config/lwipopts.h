@@ -120,6 +120,10 @@ a lot of data that needs to be copied, this should be set high. */
    interfaces. DHCP is not implemented in lwIP 0.5.1, however, so
    turning this on does currently not work. */
 #define LWIP_DHCP               1
+#define LWIP_DNS                1
+#define DNS_MAX_SERVERS         3
+#define DNS_MAX_RETRIES         2
+#define DNS_TMR_INTERVAL        1000
 
 
 /* ---------- UDP options ---------- */
@@ -235,6 +239,8 @@ a lot of data that needs to be copied, this should be set high. */
 // #define TCP_NAGLE_OFF   1   //NAGLE == wait small pkt
 #define LWIP_HTTPD_SUPPORT_11_KEEPALIVE 1
 #define LWIP_HTTPD_DYNAMIC_HEADERS  1
+/* 页面在 SPI 上：打开时不把整文件放进堆，httpd 按发送窗口调用 fs_read */
+#define LWIP_HTTPD_DYNAMIC_FILE_READ 1
 #define HTTPD_SERVER_AGENT "lwIP/2.1.2 (http://savannah.nongnu.org/projects/lwip)"
 
 #define HTTPD_MAX_CONNECTIONS 8 // 增加最大连接数
@@ -261,7 +267,6 @@ a lot of data that needs to be copied, this should be set high. */
  #define TCPIP_THREAD_STACKSIZE          2048
  #define TCPIP_MBOX_SIZE                 8
  #define TCPIP_THREAD_PRIO               5  //TASK_PRIORITY_HIGH
-
 
 
 #endif /* __LWIPOPTS_H__ */

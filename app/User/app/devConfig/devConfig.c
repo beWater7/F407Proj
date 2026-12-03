@@ -493,8 +493,16 @@ int readDevParam(DEV_PARAM_PTR pStDevParam)
     CUSTOM_ASSERT(DEVINFO_MAGIC != stFate.dwMagic, return RET_ERR);
     CUSTOM_ASSERT(4*1024 < stFate.entryOffset, return RET_ERR);
 
-    SPI_FLASH_READ(PART_CONFIG, stFate.entryOffset, (uint8_t*)&stDevParam, sizeof(DEVINFO_PARAM_T));
-    //dwCrc32 = crc32_checksum((uint8_t *)&stDevParam,  sizeof(DEVINFO_PARAM_T));
+    /* 老配置的 entryLen 可能小于新结构，只读有效长度，其余保持 0（默认 DHCP/杭州） */
+    {
+        uint32_t n = stFate.entryLen;
+        if (n > sizeof(stDevParam)) {
+            n = sizeof(stDevParam);
+        }
+        if (n) {
+            SPI_FLASH_READ(PART_CONFIG, stFate.entryOffset, (uint8_t*)&stDevParam, n);
+        }
+    }
 
     memcpy(pStDevParam, &stDevParam, sizeof(DEVINFO_PARAM_T));
     return RET_OK;
@@ -732,6 +740,56 @@ int setWifiStaParam(const char *ssid, const char *psk)
  * @param    
  * @retval   N/A
  *****************************************************/
+int getWeatherLocation(char *city, uint32_t city_len,
+                       char *lat, uint32_t lat_len,
+                       char *lon, uint32_t lon_len)
+{
+    if (!waitDevCfgModuleInit || !g_pstDevParam) {
+        return RET_ERR;
+    }
+    os_mutex_lock(g_stDevParamMng.lock);
+    if (g_pstDevParam->stDevParam.weatherCity[0] == '\0') {
+        wifi_nv_str_copy(city, city_len, "自动");
+        wifi_nv_str_copy(lat, lat_len, "");
+        wifi_nv_str_copy(lon, lon_len, "");
+    } else {
+        wifi_nv_str_copy(city, city_len, g_pstDevParam->stDevParam.weatherCity);
+        wifi_nv_str_copy(lat, lat_len, g_pstDevParam->stDevParam.weatherLat);
+        wifi_nv_str_copy(lon, lon_len, g_pstDevParam->stDevParam.weatherLon);
+    }
+    os_mutex_unlock(g_stDevParamMng.lock);
+    return RET_OK;
+}
+
+int setWeatherLocation(const char *city, const char *lat, const char *lon)
+{
+    int is_auto;
+
+    if (!city || !city[0]) {
+        return RET_ERR;
+    }
+    is_auto = (strcmp(city, "自动") == 0 || strcmp(city, "auto") == 0);
+    if (!is_auto && (!lat || !lat[0] || !lon || !lon[0])) {
+        return RET_ERR;
+    }
+    if (strlen(city) >= sizeof(g_pstDevParam->stDevParam.weatherCity) ||
+        (lat && strlen(lat) >= sizeof(g_pstDevParam->stDevParam.weatherLat)) ||
+        (lon && strlen(lon) >= sizeof(g_pstDevParam->stDevParam.weatherLon))) {
+        return RET_ERR;
+    }
+    waitModuleInit();
+    os_mutex_lock(g_stDevParamMng.lock);
+    wifi_nv_str_copy(g_pstDevParam->stDevParam.weatherCity,
+                     sizeof(g_pstDevParam->stDevParam.weatherCity), city);
+    wifi_nv_str_copy(g_pstDevParam->stDevParam.weatherLat,
+                     sizeof(g_pstDevParam->stDevParam.weatherLat), is_auto ? "" : lat);
+    wifi_nv_str_copy(g_pstDevParam->stDevParam.weatherLon,
+                     sizeof(g_pstDevParam->stDevParam.weatherLon), is_auto ? "" : lon);
+    os_mutex_unlock(g_stDevParamMng.lock);
+    devParamSave();
+    return RET_OK;
+}
+
 void devParamSave()
 {
     waitModuleInit();

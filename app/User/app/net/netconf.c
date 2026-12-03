@@ -32,7 +32,8 @@
 /*#include "lwip/tcp_impl.h"*/
 #include "lwip/priv/tcp_priv.h" //BY ldy 
 #include "lwip/udp.h"
-#include "lwip/etharp.h" //BY ldy
+#include "lwip/etharp.h"
+#include "lwip/dns.h" //BY ldy
 #include "lwip/dhcp.h"
 #include "ethernetif.h"
 #include "netconf.h"
@@ -43,6 +44,7 @@
 #include "netif/ethernet.h" //?????????ethernet_input added by ldy
 #include "lwip/netif.h"
 #include "lwip/tcpip.h"
+#include "log.h"
 
 
 /* Private typedef -----------------------------------------------------------*/
@@ -66,6 +68,38 @@ volatile uint8_t DHCP_state;
 
 /* Private functions ---------------------------------------------------------*/
 void LwIP_DHCP_Process_Handle(void);
+
+/* 包一层：link 状态变化落一条事件/异常，再交给原 PHY 回调重配 MAC。
+ * network_init 在 MIDWARE 早于 log_init，首次 link 事件会被丢弃，
+ * app_log_boot_events() 会补一条当前状态。 */
+
+/* 静态 IP 时 DHCP 不会下发 DNS；给 ping/HTTP 客户端配默认 DNS。 */
+static void netconf_apply_dns(void)
+{
+    ip_addr_t dns;
+
+    if (!netif_is_up(&gnetif)) {
+        return;
+    }
+    if (!ip_addr_isany(&gnetif.gw)) {
+        dns_setserver(0, &gnetif.gw);
+    }
+    IP4_ADDR(&dns, 223, 5, 5, 5);
+    dns_setserver(1, &dns);
+    IP4_ADDR(&dns, 114, 114, 114, 114);
+    dns_setserver(2, &dns);
+}
+
+static void app_eth_link_cb(struct netif *netif)
+{
+    if (netif_is_link_up(netif)) {
+        log_event(LOG_TYPE_EVENT, LOG_MOD_NET, "link up");
+        netconf_apply_dns();
+    } else {
+        log_event(LOG_TYPE_EXC, LOG_MOD_NET, "link down");
+    }
+    hal_eth_on_link(netif);
+}
 /**
 * @brief  Initializes the lwIP stack for ????
 * @param  None
@@ -134,6 +168,8 @@ void LwIP_Init(void)
     DHCP_state = DHCP_START;
 #else
     LOGR(LOG_MOD_NET, "static IP %d.%d.%d.%d\r\n", IP_ADDR0, IP_ADDR1, IP_ADDR2, IP_ADDR3);
+    log_event(LOG_TYPE_EVENT, LOG_MOD_NET, "static IP %d.%d.%d.%d",
+              IP_ADDR0, IP_ADDR1, IP_ADDR2, IP_ADDR3);
 #endif /* USE_DHCP */
   }
   else
@@ -148,8 +184,21 @@ void LwIP_Init(void)
 
 #if LWIP_NETIF_LINK_CALLBACK
   /* Set the link callback function, this function is called on change of link status*/
-  netif_set_link_callback(&gnetif, (netif_status_callback_fn)hal_eth_on_link);
+  netif_set_link_callback(&gnetif, app_eth_link_cb);
 #endif
+
+  /* 静态 IP 时 DHCP 不会下发 DNS；给 ping/HTTP 客户端配默认 DNS。
+   * 首选网关，备用公共 DNS。 */
+  if (netif_is_up(&gnetif)) {
+      ip_addr_t dns;
+      if (!ip_addr_isany(&gnetif.gw)) {
+          dns_setserver(0, &gnetif.gw);
+      }
+      IP4_ADDR(&dns, 223, 5, 5, 5);
+      dns_setserver(1, &dns);
+      IP4_ADDR(&dns, 114, 114, 114, 114);
+      dns_setserver(2, &dns);
+  }
 }
 
 
@@ -241,9 +290,10 @@ void lwip_netif_init(void)
 
 #if LWIP_NETIF_LINK_CALLBACK
   /* Set the link callback function, this function is called on change of link status*/
-  netif_set_link_callback(&gnetif, (netif_status_callback_fn)hal_eth_on_link);
-#endif	
+  netif_set_link_callback(&gnetif, app_eth_link_cb);
+#endif
 
+  netconf_apply_dns();
 }
 
 
@@ -372,6 +422,7 @@ void LwIP_DHCP_Process_Handle(void)
       /* clear old IP every time we (re)start DHCP */
       IPaddress = 0;
       LOGR(LOG_MOD_NET, "dhcp start\r\n");
+      log_event(LOG_TYPE_EVENT, LOG_MOD_NET, "dhcp start");
     }
     break;
 
@@ -389,6 +440,9 @@ void LwIP_DHCP_Process_Handle(void)
              (uint8_t)(IPaddress >> 16), (uint8_t)(IPaddress >> 24),
              NETMASK_ADDR0, NETMASK_ADDR1, NETMASK_ADDR2, NETMASK_ADDR3,
              GW_ADDR0, GW_ADDR1, gw_addr2, GW_ADDR3);
+        log_event(LOG_TYPE_EVENT, LOG_MOD_NET, "IP %d.%d.%d.%d",
+                  (uint8_t)(IPaddress), (uint8_t)(IPaddress >> 8),
+                  (uint8_t)(IPaddress >> 16), (uint8_t)(IPaddress >> 24));
         hal_led_on(HAL_LED_1);
       }
       else
@@ -407,6 +461,8 @@ void LwIP_DHCP_Process_Handle(void)
 
           LOGR(LOG_MOD_NET, "DHCP timeout, fallback static IP %d.%d.%d.%d\r\n",
                IP_ADDR0, IP_ADDR1, IP_ADDR2, IP_ADDR3);
+          log_event(LOG_TYPE_EXC, LOG_MOD_NET, "DHCP timeout, fallback %d.%d.%d.%d",
+                    IP_ADDR0, IP_ADDR1, IP_ADDR2, IP_ADDR3);
           hal_led_on(HAL_LED_1);
         }
       }

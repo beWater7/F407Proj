@@ -11,6 +11,8 @@ PROJ_ROOT := $(abspath ..)
 SOC ?= stm32f4
 BOARD ?= f407zg
 PLATFORM := $(PROJ_ROOT)/platform
+include $(PLATFORM)/boards/$(BOARD)/app_slot.mk
+.DEFAULT_GOAL := all
 BUILD_DIR = build
 OBJ_DIR = $(BUILD_DIR)/obj
 
@@ -69,14 +71,14 @@ else
 Q := @
 endif
 
-all: $(BUILD_DIR)/$(PROJECT).bin
+all: $(APP_SLOT_CFG) $(BUILD_DIR)/$(PROJECT).bin
 
 RAM_LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/loader.ld -Wl,--gc-sections -Wl,-Map=build/loader.map --specs=nano.specs -Wl,--print-memory-usage
 
-$(BUILD_DIR)/$(PROJECT).elf: $(OBJS)
+$(BUILD_DIR)/$(PROJECT).elf: $(OBJS) $(APP_SLOT_CFG)
 	@mkdir -p $(BUILD_DIR)
 	@echo "LD  $@ (SRAM 0x20000000)"
-	$(Q)$(LD) $(CFLAGS) $(INCLUDE_PATH) $^ $(RAM_LDFLAGS) -o $@
+	$(Q)$(LD) $(CFLAGS) $(INCLUDE_PATH) $(OBJS) $(RAM_LDFLAGS) -o $@
 
 $(BUILD_DIR)/$(PROJECT).bin: $(BUILD_DIR)/$(PROJECT).elf
 	@echo "BIN $@"
@@ -100,7 +102,7 @@ loader_flash: $(BUILD_DIR)/loader_flash.bin
 $(OBJ_DIR)/loader/Libraries/%.o: CFLAGS += -Wno-deprecated -Wno-unused-parameter -Wno-misleading-indentation
 $(OBJ_DIR)/platform/%.o: CFLAGS += -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable
 
-$(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.c
+$(OBJ_DIR)/%.o: $(PROJ_ROOT)/%.c $(APP_SLOT_CFG)
 	@mkdir -p $(dir $@)
 	@echo "CC  $<"
 	$(Q)$(CC) $(CFLAGS) $(INCLUDE_PATH) -c $< -o $@

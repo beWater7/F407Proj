@@ -1,7 +1,7 @@
 import ctypes
 import json
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox, filedialog, colorchooser
+from tkinter import ttk, scrolledtext, messagebox, filedialog, colorchooser, font as tkfont
 import serial
 import serial.tools.list_ports
 import threading
@@ -281,8 +281,8 @@ class SerialMonitor(tk.Tk):
         global serial_stop
         serial_stop = 'reset'
         super().__init__()
-        self.title("串口监控器（带系统时间戳 + ANSI彩色 + 野火初始化）")
-        self.configure(bg="#2d2d2d")
+        self.title("串口终端")
+        self.configure(bg="#0c1017")
         # 窗口尺寸不在这里写死：控件建完后由 _fit_to_content() 按实际内容算。
         # (旧代码写死 1400x1200，在本机 tk scaling≈2.67 的 HiDPI 下，
         #  工具栏一行需要 ~2200px，右侧「复位」「展示时间」会被窗口裁掉)
@@ -310,6 +310,8 @@ class SerialMonitor(tk.Tk):
         self.logfile = None
         self._pending_cr = False  # 跨包的 \r，避免把 \r\n 拆开后误清行
         self._ansi_pending = ''   # 跨包未完成的 ANSI CSI（避免露出 [1;33m）
+        self._echo_expect = ''   # 刚发出去、板上还会再回显的那一行
+        self._echo_got = ''      # 回显已经对上的前缀，可能拆在两个包里
         self._current_ansi_tag = 'reset'  # 跨包保持当前颜色
         self.reader_paused = False  # YMODEM 期间暂停读线程，避免抢 ACK/C
         self._ymodem_busy = False
@@ -456,6 +458,10 @@ class SerialMonitor(tk.Tk):
             self.serial_port.write((cmd + '\r').encode('utf-8', errors='ignore'))
         except Exception as e:
             self.print_text(f"[错误] 发送失败: {e}\n", 'red')
+            return "break"
+        # 板上 shell_getchar 会把这行每个字符再发回来。窗口里已经画过，丢掉这段回显。
+        self._echo_expect = cmd
+        self._echo_got = ''
 
         return "break"
 
@@ -578,111 +584,140 @@ class SerialMonitor(tk.Tk):
                 return s[:i]
         return s
 
+    def _pick_font(self, size, mono=False):
+        """界面用系统里有的无衬线字体，日志区仍用等宽字体。"""
+        families = set(tkfont.families(self))
+        if mono:
+            candidates = ("JetBrains Mono", "DejaVu Sans Mono", "Consolas", "Courier New")
+        else:
+            candidates = ("Noto Sans CJK SC", "Source Han Sans SC",
+                          "WenQuanYi Micro Hei", "PingFang SC", "DejaVu Sans")
+        for name in candidates:
+            if name in families:
+                return (name, size)
+        return ("TkFixedFont" if mono else "TkDefaultFont", size)
+
     def create_widgets(self):
+        BG = "#0c1017"
+        CARD = "#141b27"
+        LINE = "#243044"
+        TEXT = "#e8eef8"
+        MUTED = "#93a0b8"
+        ACCENT = "#7dd3fc"
+        ui = self._pick_font(10)
+        mono = self._pick_font(11, mono=True)
+
         style = ttk.Style(self)
         style.theme_use('clam')
-        style.configure("TLabel", background="#2d2d2d", foreground="#d4d4d4", font=("Consolas", 11))
-        style.configure("TButton", font=("Consolas", 11))
-        style.configure("TEntry", font=("Consolas", 11))
-        style.configure("TCombobox", font=("Consolas", 11))
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG, foreground=TEXT, font=ui)
+        style.configure("Title.TLabel", background=BG, foreground=TEXT, font=(ui[0], 16))
+        style.configure("Hint.TLabel", background=BG, foreground=MUTED, font=ui)
+        style.configure("StatusOff.TLabel", background=BG, foreground=MUTED, font=ui)
+        style.configure("StatusOn.TLabel", background=BG, foreground="#34d399", font=ui)
+        style.configure("TButton", font=ui, padding=(8, 3),
+                        background=CARD, foreground=TEXT, bordercolor=LINE,
+                        lightcolor=LINE, darkcolor=LINE, focuscolor=BG)
+        style.map("TButton",
+                  background=[("disabled", "#10161f"), ("active", "#1c2838")],
+                  foreground=[("disabled", "#5c6b80")])
+        style.configure("Primary.TButton", background="#38bdf8", foreground="#041018",
+                        bordercolor="#38bdf8", lightcolor="#38bdf8", darkcolor="#0ea5e9",
+                        font=ui, padding=(8, 3))
+        style.map("Primary.TButton",
+                  background=[("disabled", "#1c2636"), ("active", "#7dd3fc")],
+                  foreground=[("disabled", "#5c6b80"), ("!disabled", "#041018")])
+        style.configure("TEntry", font=mono, fieldbackground="#0b1018",
+                        foreground=TEXT, bordercolor=LINE, lightcolor=LINE, darkcolor=LINE)
+        style.configure("TCombobox", font=ui, fieldbackground="#0b1018",
+                        background=CARD, foreground=TEXT, arrowcolor=TEXT,
+                        bordercolor=LINE, lightcolor=LINE, darkcolor=LINE)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", "#0b1018"), ("disabled", "#10161f")],
+                  foreground=[("readonly", TEXT)])
+        style.configure("TCheckbutton", background=BG, foreground=TEXT, font=ui,
+                        focuscolor=BG)
+        style.map("TCheckbutton", background=[("active", BG)])
+        style.configure("TLabelframe", background=BG, bordercolor=LINE,
+                        lightcolor=LINE, darkcolor=LINE, relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background=BG, foreground=ACCENT, font=ui)
+        style.configure("Horizontal.TScale", background=BG, troughcolor="#1c2636")
 
-        # 按钮内边距收窄：HiDPI 下默认 padding 被缩放整除后会虚胖
-        # (每个按钮曾达 214px，11 个排一行要 2191px，窗口被迫很宽)
-        style.configure("TButton", font=("Consolas", 11), padding=(2, 2))
-        # LabelFrame 深色描边：分组框要和暗色主题协调
-        style.configure("TLabelframe", background="#2d2d2d",
-                        bordercolor="#3c3c3c", relief="solid", borderwidth=1)
-        style.configure("TLabelframe.Label", background="#2d2d2d",
-                        foreground="#8ab4f8", font=("Consolas", 11))
+        header = ttk.Frame(self)
+        header.pack(fill='x', padx=16, pady=(14, 0))
+        ttk.Label(header, text="串口终端", style="Title.TLabel").pack(side='left')
+        self.lbl_status = ttk.Label(header, text="未连接", style="StatusOff.TLabel")
+        self.lbl_status.pack(side='right')
 
-        # 统一网格内边距：所有控件用同一组，间距才规整
-        P = {'padx': 4, 'pady': 3}
+        # 两行对齐的控制条：连接在上，会话和外观左右分开，避免高低不一的分组框。
+        bar = ttk.Frame(self)
+        bar.pack(fill='x', padx=16, pady=(12, 0))
 
-        # ================= 工具栏：按功能分组 + grid 对齐 =================
-        # 用 grid 而不是 pack：同一列的控件宽度自动对齐（sticky='ew'），
-        # 按钮不会各自长短不一。分组用 LabelFrame，一眼看清归属。
-        frm_bar = ttk.Frame(self)
-        frm_bar.pack(fill='x', padx=10, pady=(8, 2))
+        row_conn = ttk.Frame(bar)
+        row_conn.pack(fill='x')
 
-        # ---- 分组 1：连接 ----
-        lf_conn = ttk.LabelFrame(frm_bar, text=" 连接 ")
-        lf_conn.grid(row=0, column=0, sticky='new', padx=(0, 6))
-        lf_conn.columnconfigure(1, weight=1)
+        def _gap(parent, text, widget):
+            ttk.Label(parent, text=text, style="Hint.TLabel").pack(side='left', padx=(0, 6))
+            widget.pack(side='left', padx=(0, 14))
 
-        ttk.Label(lf_conn, text="串口:").grid(row=0, column=0, sticky='w', **P)
-        self.cb_ports = ttk.Combobox(lf_conn, width=12, values=self.get_ports(), state='readonly')
-        self.cb_ports.grid(row=0, column=1, sticky='ew', **P)
-        if self.cfg.get("port"):            # 恢复上次选的串口
+        self.cb_ports = ttk.Combobox(row_conn, width=22, values=self.get_ports(), state='readonly')
+        _gap(row_conn, "串口", self.cb_ports)
+        if self.cfg.get("port"):
             self.cb_ports.set(self.cfg["port"])
-        self.btn_refresh = ttk.Button(lf_conn, text="刷新", command=self.refresh_ports)
-        self.btn_refresh.grid(row=0, column=2, sticky='ew', **P)
-        # 勾选后：打开串口时故意脉冲 DTR/RTS 复位，便于抓启动日志
+        self.cb_baud = ttk.Combobox(
+            row_conn, width=10, state='readonly',
+            values=["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"])
+        self.cb_baud.set(str(self.cfg.get("baud") or "115200"))
+        _gap(row_conn, "波特率", self.cb_baud)
+        self.btn_refresh = ttk.Button(row_conn, text="刷新", command=self.refresh_ports)
+        self.btn_refresh.pack(side='left', padx=(0, 8))
+        self.btn_start = ttk.Button(row_conn, text="打开串口", command=self.start, style="Primary.TButton")
+        self.btn_start.pack(side='left', padx=(0, 8))
+        self.btn_stop = ttk.Button(row_conn, text="关闭串口", command=self.stop, state='disabled')
+        self.btn_stop.pack(side='left', padx=(0, 14))
         self.chk_reset_on_open = ttk.Checkbutton(
-            lf_conn, text="打开时复位", variable=self.reset_on_open)
-        self.chk_reset_on_open.grid(row=0, column=3, sticky='w', **P)
+            row_conn, text="打开时复位", variable=self.reset_on_open)
+        self.chk_reset_on_open.pack(side='left')
 
-        ttk.Label(lf_conn, text="波特率:").grid(row=1, column=0, sticky='w', **P)
-        self.cb_baud = ttk.Combobox(lf_conn, width=10, values=["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"], state='readonly')
-        self.cb_baud.grid(row=1, column=1, sticky='ew', **P)
-        self.cb_baud.set(str(self.cfg.get("baud") or "115200"))   # 恢复上次波特率
-        self.btn_start = ttk.Button(lf_conn, text="打开串口", command=self.start)
-        self.btn_start.grid(row=1, column=2, sticky='ew', **P)
-        self.btn_stop = ttk.Button(lf_conn, text="关闭串口", command=self.stop, state='disabled')
-        self.btn_stop.grid(row=1, column=3, sticky='ew', **P)
+        row_tools = ttk.Frame(bar)
+        row_tools.pack(fill='x', pady=(10, 0))
+        tools_l = ttk.Frame(row_tools)
+        tools_l.pack(side='left')
+        tools_r = ttk.Frame(row_tools)
+        tools_r.pack(side='right')
 
-        # ---- 分组 2：操作 ----
-        lf_oper = ttk.LabelFrame(frm_bar, text=" 操作 ")
-        lf_oper.grid(row=0, column=1, sticky='new')
-
-        #新增暂停模式
-        self.btn_pause = ttk.Button(lf_oper, text="暂停显示", command=self.toggle_pause, state='disabled')
-        self.btn_pause.grid(row=0, column=0, sticky='ew', **P)
-        #新增复位模式（不关串口，脉冲复位以便观察启动日志）
-        self.btn_reset = ttk.Button(lf_oper, text="复位", command=self.reset, state='disabled')
-        self.btn_reset.grid(row=0, column=1, sticky='ew', **P)
-        #系统时间戳
-        self.btn_sysTime = ttk.Button(lf_oper, text="展示时间", command=self.systemTime, state='disabled')
-        self.btn_sysTime.grid(row=0, column=2, sticky='ew', **P)
-
-        # ---- 分组 3：外观（背景色 / 透明度）----
-        lf_look = ttk.LabelFrame(frm_bar, text=" 外观 ")
-        lf_look.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(6, 0))
-        # 只在尾部留一个"吸收列"：多余宽度都被它吃掉，
-        # 控件保持自然尺寸，不会被 columnconfigure(1, weight=1) 拉成超宽下拉框
-        lf_look.columnconfigure(4, weight=1)
+        self.btn_pause = ttk.Button(tools_l, text="暂停显示", command=self.toggle_pause, state='disabled')
+        self.btn_pause.pack(side='left', padx=(0, 8))
+        self.btn_reset = ttk.Button(tools_l, text="复位", command=self.reset, state='disabled')
+        self.btn_reset.pack(side='left', padx=(0, 8))
+        self.btn_sysTime = ttk.Button(tools_l, text="展示时间", command=self.systemTime, state='disabled')
+        self.btn_sysTime.pack(side='left')
 
         self._bg_color = self.DEFAULT_BG
-
-        ttk.Label(lf_look, text="背景:").grid(row=0, column=0, sticky='w', **P)
         self.bg_choice = tk.StringVar(value="石墨 #1e1e1e")
-        self.cb_bg = ttk.Combobox(lf_look, width=14, state='readonly',
+        ttk.Label(tools_r, text="背景", style="Hint.TLabel").pack(side='left', padx=(0, 6))
+        self.cb_bg = ttk.Combobox(tools_r, width=14, state='readonly',
                                   textvariable=self.bg_choice,
                                   values=list(self.BG_PRESETS.keys()))
-        self.cb_bg.grid(row=0, column=1, sticky='w', **P)
+        self.cb_bg.pack(side='left', padx=(0, 8))
         self.cb_bg.bind('<<ComboboxSelected>>', self._on_bg_preset)
+        self.btn_pick = ttk.Button(tools_r, text="取色", command=self._pick_bg_color)
+        self.btn_pick.pack(side='left', padx=(0, 8))
+        self.btn_look_reset = ttk.Button(tools_r, text="重置", command=self._reset_look)
+        self.btn_look_reset.pack(side='left', padx=(0, 16))
+        ttk.Label(tools_r, text="透明度", style="Hint.TLabel").pack(side='left', padx=(0, 6))
+        self.lbl_alpha_val = ttk.Label(tools_r, text="100%", width=5, anchor='e')
+        self.scale_alpha = ttk.Scale(tools_r, from_=30, to=100, orient='horizontal',
+                                     length=140, command=self._on_alpha_change)
+        self.scale_alpha.pack(side='left', padx=(0, 6))
+        self.lbl_alpha_val.pack(side='left')
+        self.scale_alpha.set(100)
 
-        self.btn_pick = ttk.Button(lf_look, text="取色…", command=self._pick_bg_color)
-        self.btn_pick.grid(row=0, column=2, sticky='w', **P)
-        self.btn_look_reset = ttk.Button(lf_look, text="重置外观", command=self._reset_look)
-        self.btn_look_reset.grid(row=0, column=3, sticky='w', **P)
-
-        ttk.Label(lf_look, text="透明度:").grid(row=1, column=0, sticky='w', **P)
-        self.scale_alpha = ttk.Scale(lf_look, from_=30, to=100, orient='horizontal',
-                                     length=200, command=self._on_alpha_change)
-        self.scale_alpha.grid(row=1, column=1, sticky='w', **P)
-        # 数值标签：等宽 + 右对齐，滑动时数字不跳位
-        self.lbl_alpha_val = ttk.Label(lf_look, text="100%", width=5, anchor='w')
-        self.lbl_alpha_val.grid(row=1, column=2, sticky='w', **P)
-        self.scale_alpha.set(100)   # 必须在 lbl_alpha_val 之后
-
-        # ================= 日志路径：独占一行，保证路径完整可见 =================
-        # 之前和 3 个按钮挤在同一行，输入框只剩 ~300px，路径被截断
         frm_log = ttk.Frame(self)
-        frm_log.pack(fill='x', padx=10, pady=(6, 2))
-        frm_log.columnconfigure(1, weight=1)   # 输入框吃掉剩余全部宽度
+        frm_log.pack(fill='x', padx=16, pady=(10, 0))
+        frm_log.columnconfigure(1, weight=1)
 
-        # 标签用简写"日志:"，把宽度让给输入框 —— 路径才显示得全
-        ttk.Label(frm_log, text="日志:").grid(row=0, column=0, sticky='w', padx=(0, 4))
+        ttk.Label(frm_log, text="日志", style="Hint.TLabel").grid(row=0, column=0, sticky='w', padx=(0, 8))
         # 默认保存路径优先级：上次配置 > 环境变量 SERIAL_LOG_DIR > ~/gitProj/log
         _default_log = (self.cfg.get("log_path")
                         or os.environ.get("SERIAL_LOG_DIR")
@@ -701,9 +736,20 @@ class SerialMonitor(tk.Tk):
         self.btn_ymodem = ttk.Button(frm_log, text="YMODEM上传", command=self.send_file_via_ymodem)
         self.btn_ymodem.grid(row=0, column=3, padx=(4, 0))
 
-        #设置串口输出数据格式，字体:Lucida Console \ Consolas \ Courier New，大小
-        self.txt_output = scrolledtext.ScrolledText(self, font=("Consolas", 10), bg=self.DEFAULT_BG, fg="#f0f0f0", insertbackground="white")
-        self.txt_output.pack(fill='both', expand=True, padx=10, pady=10)
+        term_wrap = tk.Frame(self, bg="#243044", highlightthickness=0)
+        term_wrap.pack(fill='both', expand=True, padx=12, pady=(8, 8))
+        self.txt_output = scrolledtext.ScrolledText(
+            term_wrap, font=mono, bg=self.DEFAULT_BG, fg="#f0f0f0",
+            insertbackground="#f0f0f0", relief='flat', borderwidth=0,
+            highlightthickness=0, padx=8, pady=8,
+            selectbackground="#1d4e89", selectforeground="#f8fafc")
+        self.txt_output.pack(fill='both', expand=True, padx=1, pady=1)
+        try:
+            self.txt_output.vbar.configure(
+                bg="#121826", troughcolor="#0b1018", activebackground="#334155",
+                highlightthickness=0, bd=0, width=10)
+        except tk.TclError:
+            pass
         
         # 默认字体--白色        
         self.txt_output.tag_config('reset', foreground='#ffffff')
@@ -715,13 +761,15 @@ class SerialMonitor(tk.Tk):
         self.txt_output.tag_config('blue', foreground='#569cd6')
         self.txt_output.tag_config('magenta', foreground='#c586c0')
         self.txt_output.tag_config('cyan', foreground='#4ec9b0')
-        self.txt_output.tag_config('bold', font=("Consolas", 12, "bold"))
+        self.txt_output.tag_config('bold', font=(mono[0], mono[1] + 1, "bold"))
 
         # 恢复上次保存的外观（背景色 + 透明度）；无配置则用默认
         self._restore_look()
 
         # 右键菜单
-        self.context_menu = tk.Menu(self.txt_output, tearoff=0)
+        self.context_menu = tk.Menu(
+            self.txt_output, tearoff=0, bg="#141b27", fg="#e8eef8",
+            activebackground="#1c3a52", activeforeground="#e8eef8", bd=0)
         self.context_menu.add_command(label="复制", command=lambda: self.txt_output.event_generate("<<Copy>>"))
         self.context_menu.add_command(label="粘贴", command=lambda: self.txt_output.event_generate("<<Paste>>"))
         self.context_menu.add_command(label="全选", command=lambda: self.txt_output.tag_add("sel", "1.0", "end"))
@@ -730,8 +778,8 @@ class SerialMonitor(tk.Tk):
         self.txt_output.bind("<Button-3>", self.show_context_menu)
 
         frm_input = ttk.Frame(self)
-        frm_input.pack(fill='x', padx=10, pady=(0,10))
-        self.ent_input = ttk.Entry(frm_input, font=("Consolas", 12))
+        frm_input.pack(fill='x', padx=12, pady=(0, 12))
+        self.ent_input = ttk.Entry(frm_input, font=mono)
         self.ent_input.pack(side='left', fill='x', expand=True)
         self.ent_input.bind('<Return>', self.send_command)
         self.ent_input.bind("<Up>", self._ent_history_up)
@@ -743,14 +791,14 @@ class SerialMonitor(tk.Tk):
         self._ent_draft = ''
         self.shell_commands = set()  # 从 help 输出 + 历史动态积累
 
-        self.btn_send = ttk.Button(frm_input, text="发送", command=self.send_command)
+        self.btn_send = ttk.Button(frm_input, text="发送", command=self.send_command, style="Primary.TButton")
         self.btn_send.pack(side='left', padx=6)
 
     # 窗口目标宽高比(宽:高)。终端类窗口横向略宽更协调；
     # 高度还会被"内容最小高度"和屏幕可用高度夹住。
     TARGET_ASPECT = 1.25
 
-    def _fit_to_content(self, min_w=900, min_h=800):
+    def _fit_to_content(self, min_w=1280, min_h=760):
         """按控件实际需要的最小尺寸设置窗口，保证工具栏按钮全部可见。
 
         宽度：必须由工具栏内容决定，写死会把右侧按钮裁掉。
@@ -771,8 +819,8 @@ class SerialMonitor(tk.Tk):
         avail_w = max(min_w, scr_w - 60)
         avail_h = max(min_h, scr_h - 120)
 
-        # 宽度：内容需要多少给多少，夹到屏幕内
-        w = max(min_w, min(need_w, avail_w))
+        # 默认比控件所需更宽，日志行能一次看完。窄于这个值的旧尺寸不再把窗口缩回去。
+        w = min(max(need_w, min_w, 1560), avail_w)
 
         # 高度：按目标宽高比由宽度推出，但不小于内容最小高度、不超过屏幕
         target_h = int(w / self.TARGET_ASPECT)
@@ -784,12 +832,16 @@ class SerialMonitor(tk.Tk):
         if isinstance(saved, str):
             m = re.match(r'^(\d+)x(\d+)', saved)
             if m:
-                w = max(min_w, min(max(w, int(m.group(1))), avail_w))
-                h = max(min_h, min(max(h, int(m.group(2))), avail_h))
+                saved_w = int(m.group(1))
+                saved_h = int(m.group(2))
+                if saved_w > w:
+                    w = min(saved_w, avail_w)
+                if saved_h > h:
+                    h = min(saved_h, avail_h)
 
         self.geometry(f"{w}x{h}")
-        # 最小宽度同 w：往回拖也不能窄到把按钮裁掉；高度允许自由缩小
-        self.minsize(w, min_h)
+        # 最小宽度只守住控件不被裁切，默认窗口可以比它更宽
+        self.minsize(min(max(need_w, 1100), w), 640)
 
     # ==================== 配置持久化 ====================
     def _load_config(self):
@@ -1167,6 +1219,7 @@ class SerialMonitor(tk.Tk):
         # 记录本次成功使用的串口/波特率，下次启动自动预选
         self._save_config()
         tip = "（打开时复位：开）" if self.reset_on_open.get() else "（打开时复位：关，不关串口也能用「复位」抓启动日志）"
+        self.lbl_status.configure(text="%s  ·  %s" % (port, baud), style="StatusOn.TLabel")
         self.print_text(f"[系统] 串口 {port} 已打开，波特率 {baud} {tip}\n", 'green')
         self.txt_output.focus_set()
         #串口数据读取线程
@@ -1283,6 +1336,7 @@ class SerialMonitor(tk.Tk):
         self.btn_reset.config(state='disabled')
         self.btn_sysTime.config(state='disabled')
         
+        self.lbl_status.configure(text="未连接", style="StatusOff.TLabel")
         self.print_text("[系统] 串口已关闭\n", 'yellow')
  
     def toggle_pause(self):
@@ -1332,6 +1386,30 @@ class SerialMonitor(tk.Tk):
         self._learn_commands_from_text(text)
         self.insert_ansi(text)
 
+    def _strip_remote_echo(self, text):
+        """丢掉与刚发送命令一致的回显。对不上就原样补回，避免吃掉真正的输出。"""
+        expect = self._echo_expect
+        if not expect or not text:
+            return text
+        got = self._echo_got
+        for i, ch in enumerate(text):
+            if ch in '\r\n':
+                self._echo_expect = ''
+                self._echo_got = ''
+                return text[i:]
+            if len(got) < len(expect) and ch == expect[len(got)]:
+                got += ch
+                if len(got) == len(expect):
+                    self._echo_expect = ''
+                    self._echo_got = ''
+                    return text[i + 1:]
+                continue
+            self._echo_expect = ''
+            self._echo_got = ''
+            return got + text[i:]
+        self._echo_got = got
+        return ''
+
     def insert_ansi(self, text):
         if self.paused:
             return
@@ -1339,6 +1417,9 @@ class SerialMonitor(tk.Tk):
         # 统一同包内的 CRLF（必须在按 \\r 清行之前做，否则 \\r\\n 会被拆成清行+换行）
         text = text.replace('\r\r\n', '\n').replace('\r\n', '\n')
         text = re.sub(r'\r+', '\r', text)
+        text = self._strip_remote_echo(text)
+        if not text:
+            return
 
         # 提示符前多余空行折叠（命令输出末尾 \\n + 提示符前缀 \\r\\n）
         for prefix in self.prompt_prefix_list:

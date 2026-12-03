@@ -14,6 +14,7 @@
 #include "os_debug.h"
 #include "flash_manage.h"
 #include "log.h"
+#include "os_log.h"
 #include "node_tree.h"
 #include "os_task.h"
 #include "crc.h"
@@ -28,6 +29,23 @@ static char *gs_byUserFileBase = NULL;
 static os_task_handle s_ota_bg_tasks[OTA_BG_TASK_MAX];
 static uint8_t s_ota_bg_n;
 static uint8_t s_ota_heap_busy;
+/* 1：这次 os_malloc 失败允许返回 NULL。malloc 钩子看到后不再停机。 */
+static volatile int s_malloc_soft;
+
+int ota_malloc_fail_is_soft(void)
+{
+    return s_malloc_soft;
+}
+
+static void *ota_malloc_soft(size_t len)
+{
+    void *p;
+
+    s_malloc_soft = 1;
+    p = os_malloc(len ? len : 1U);
+    s_malloc_soft = 0;
+    return p;
+}
 
 void setWebUpgrade(uint8_t byStatus);
 
@@ -77,19 +95,13 @@ void ota_prepare_heap(void *keep_http_state)
     upgrade_buf_release();
     s_ota_heap_busy = 1;
 
-    /* 关掉其它 GET/POST，释放 fs.c 里可能高达数百 KB 的 ReadBuffer */
-    httpd_close_all_except(keep_http_state);
-
-    for (i = 0; i < s_ota_bg_n; i++) {
-        if (s_ota_bg_tasks[i] != NULL) {
-            os_task_suspend(s_ota_bg_tasks[i]);
-        }
-    }
-
-    telnet = os_task_find_by_name("TelnetSession");
-    if (telnet != NULL) {
-        os_task_suspend(telnet);
-    }
+    /* 不要在这里关闭其它 HTTP 连接/挂起任务：网页终端/日志页还有 in-flight
+     * POST，强行 http_close 会在 tcpip 线程里 double-free，踩坏 FreeRTOS 堆，
+     * 导致紧接着的 448KB/784KB OTA 缓冲 malloc 失败。SPI 访问本身有分区互斥，
+     * 升级期间其它连接最多短暂阻塞，不会破坏数据。 */
+    (void)keep_http_state;
+    (void)i;
+    (void)telnet;
 
     after = (uint32_t)os_heap_free();
     os_printf(KERN_WARN"OTA prepare heap: free %lu -> %lu (+%ld)\r\n",
@@ -193,7 +205,7 @@ int upgrade_web(uint8 *data, uint32 len)
     os_printf(KERN_REPORT"web write ok, len=%lu size_used=%lu\n",
               (unsigned long)(len + CRCCHECKSUMLEN),
               (unsigned long)spi_flash_table[PART_WEB].size_used);
-    writeLog("web upgrade");
+    log_event(LOG_TYPE_OP, LOG_MOD_SYS, "web upgrade");
     setWebUpgrade(1);
     return RET_OK;
 }
@@ -216,6 +228,7 @@ uint8_t web_upgrade(void *conn, char *webFile, int len)
     char *post_pkt = NULL;
     (void)post_pkt;
     int8 byRet = RET_OK;
+
     HTTP_CODE code = HTTP_OK;
 
     CUSTOM_ASSERT(NULL == hs, return ERR_ARG);
@@ -237,7 +250,7 @@ uint8_t web_upgrade(void *conn, char *webFile, int len)
              */
             os_printf(KERN_WARN"[%s:%d]web upgrade start!\n",__FUNCTION__,__LINE__);
             ota_prepare_heap(hs);
-            gs_byUserFile = (char *)os_malloc(hs->pkt_len + CRCCHECKSUMLEN);
+            gs_byUserFile = (char *)ota_malloc_soft(hs->pkt_len + CRCCHECKSUMLEN);
             if(NULL == gs_byUserFile)
             {
                 os_debug("gs_byUserFile os_malloc failed (need %lu free=%u)!\r\n",
@@ -545,6 +558,20 @@ static int ota_flash_batch_open(void)
     return 0;
 }
 
+/* 暂存区开头 4KB 是管理头。镜像必须同时放得进内部槽和这块正文。 */
+static int fw_fits_staging(uint32_t len, uint32_t slot_max)
+{
+    uint32_t cap = spi_flash_table[PART_APP].size;
+
+    if (len == 0 || len > slot_max) {
+        return 0;
+    }
+    if (cap <= PARTITION_HEADER_SIZE || len > cap - PARTITION_HEADER_SIZE) {
+        return 0;
+    }
+    return 1;
+}
+
 static int ota_stream_parse_header(void)
 {
     ota_stream_ctx_t *st = &s_ota_stream;
@@ -557,8 +584,13 @@ static int ota_stream_parse_header(void)
         struct upg_header_ldr ldr;
 
         memcpy(&ldr, st->hdr_buf, sizeof(ldr));
+#if APP_DUAL_SLOT
         if (ldr.fw1_len == 0 || ldr.fw2_len == 0 ||
-            ldr.fw1_len > APP_FLASH_SIZE || ldr.fw2_len > APP_FLASH_SIZE ||
+#else
+        if (ldr.fw1_len == 0 || ldr.fw2_len != 0 ||
+#endif
+            !fw_fits_staging(ldr.fw1_len, APP1_FLASH_SIZE) ||
+            (ldr.fw2_len != 0 && !fw_fits_staging(ldr.fw2_len, APP2_FLASH_SIZE)) ||
             ldr.loader_len > (sizeof(loader_header_t) + LOADER_MAX_SIZE)) {
             os_debug("stream: bad ldr section lens\r\n");
             return -1;
@@ -570,12 +602,13 @@ static int ota_stream_parse_header(void)
         st->loader_len = ldr.loader_len;
         st->loader_got = 0;
         if (ldr.loader_len > 0) {
-            st->loader_buf = (uint8_t *)os_malloc(ldr.loader_len);
+            st->loader_buf = (uint8_t *)ota_malloc_soft(ldr.loader_len);
             if (st->loader_buf == NULL) {
                 os_debug("stream: loader malloc fail\r\n");
                 return -1;
             }
         }
+#if APP_DUAL_SLOT
         cur = ota_get_active_slot();
         if (cur == 1U) {
             st->skip_left = 0;
@@ -588,6 +621,13 @@ static int ota_stream_parse_header(void)
             st->fw_len = ldr.fw2_len;
             st->fw_left = ldr.fw2_len;
         }
+#else
+        cur = 0;
+        st->skip_left = 0;
+        st->skip_after_fw = 0;
+        st->fw_len = ldr.fw1_len;
+        st->fw_left = ldr.fw1_len;
+#endif
         st->fw_crc_run = crc32_begin();
         st->web_crc_run = crc32_begin();
         if (st->loader_len > 0) {
@@ -608,7 +648,8 @@ static int ota_stream_parse_header(void)
         struct upg_header_dual dual;
         memcpy(&dual, st->hdr_buf, sizeof(dual));
         if (dual.fw1_len == 0 || dual.fw2_len == 0 ||
-            dual.fw1_len > APP_FLASH_SIZE || dual.fw2_len > APP_FLASH_SIZE) {
+            !fw_fits_staging(dual.fw1_len, APP1_FLASH_SIZE) ||
+            !fw_fits_staging(dual.fw2_len, APP2_FLASH_SIZE)) {
             os_debug("stream: bad dual fw lens\r\n");
             return -1;
         }
@@ -645,7 +686,7 @@ static int ota_stream_parse_header(void)
     if (magic == UPG_HDR_MAGIC) {
         struct upg_header single;
         memcpy(&single, st->hdr_buf, sizeof(single));
-        if (single.fw_len == 0 || single.fw_len > APP_FLASH_SIZE) {
+        if (!fw_fits_staging(single.fw_len, APP1_FLASH_SIZE)) {
             return -1;
         }
         st->payload_need = sizeof(single) + single.fw_len + single.web_len;
@@ -668,12 +709,21 @@ static int ota_stream_parse_header(void)
 
 static int ota_stream_start_web(void)
 {
-    /* 先写占位 CRC，擦掉首扇区，再流式写 body（与 upgrade_web 顺序一致） */
+    /* 与 upg_start_web 一致：先擦整个 web 数据区，再写占位 CRC。
+     * 只写占位只会擦首扇区，后面的 web 数据写到未擦除扇区会 verify 失败，
+     * 表现为 784KB 整包在 web 段中止、不重启。 */
+    uint32_t base = spi_flash_table[PART_WEB].start_addr;
+    uint32_t end = base + PARTITION_HEADER_SIZE + CRCCHECKSUMLEN + s_ota_stream.web_len;
     uint8_t ph[CRCCHECKSUMLEN];
+
     memset(ph, '0', CRCCHECKSUMLEN - 1);
     ph[CRCCHECKSUMLEN - 1] = '\n';
     if (ota_flash_batch_open() != 0) {
         os_debug("stream: web batch begin fail\r\n");
+        return -1;
+    }
+    if (SPI_FLASH_ERASE(PART_WEB, base, end)) {
+        os_debug("stream: web erase fail\r\n");
         return -1;
     }
     if (SPI_FLASH_WRITE(PART_WEB, 0, ph, CRCCHECKSUMLEN)) {
@@ -773,15 +823,8 @@ static int ota_stream_feed(const uint8_t *data, uint32_t len)
             len -= n;
             st->payload_got += n;
             if (st->loader_got == st->loader_len) {
-                if (st->loader_len > 0) {
-                    if (upgrade_write_loader(st->loader_buf, st->loader_len) != 0) {
-                        os_debug("stream: loader stage fail\r\n");
-                        st->phase = OTA_ST_ERR;
-                        return -1;
-                    }
-                    os_free(st->loader_buf);
-                    st->loader_buf = NULL;
-                }
+                /* loader 先留在 RAM。应用标志写上之后再烧 loader，
+                 * 中途被看门狗打断也只是下次开机重试，不会只换了 loader。 */
                 st->phase = (st->skip_left > 0) ? OTA_ST_SKIP : OTA_ST_FW;
             }
             continue;
@@ -826,7 +869,7 @@ static int ota_stream_feed(const uint8_t *data, uint32_t len)
                     st->phase = OTA_ST_ERR;
                     return -1;
                 }
-                if (SPI_FLASH_WRITE(PART_APP1, st->fw_written, (uint8_t *)data, n)) {
+                if (SPI_FLASH_WRITE(PART_APP, st->fw_written, (uint8_t *)data, n)) {
                     os_debug("stream: FW write fail @%lu\r\n",
                              (unsigned long)st->fw_written);
                     st->phase = OTA_ST_ERR;
@@ -930,7 +973,14 @@ static int ota_stream_finish(void)
     if (upgrade_commit_ota_flag(st->fw_len, fw_crc) != 0) {
         return -1;
     }
-    writeLog("fw upgrade stream");
+    if (st->loader_len > 0 && st->loader_buf != NULL) {
+        if (upgrade_write_loader(st->loader_buf, st->loader_len) != 0) {
+            os_debug("stream: loader stage fail (app flag already set)\r\n");
+        }
+        os_free(st->loader_buf);
+        st->loader_buf = NULL;
+    }
+    log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade stream");
     st->phase = OTA_ST_DONE;
     return 0;
 }
@@ -979,6 +1029,8 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
         return ERR_ARG;
     }
 
+    log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade start");
+
 #if OTA_STREAM_FALLBACK
     stream_mode = s_ota_stream.active;
 #endif
@@ -1024,11 +1076,24 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                   hs->pkt_len, wDataLen, wBoundaryHeaderLen);
 
         ota_prepare_heap(hs);
-        gs_byUserFile = (char *)os_malloc(hs->pkt_len ? hs->pkt_len : 1);
+        {
+            size_t need = hs->pkt_len ? (size_t)hs->pkt_len : 1U;
+            size_t hole = os_heap_largest();
+
+            /* 整包（含 784KB 的 upg_web.bin）优先整块缓存：先收完、再擦/写，
+             * 避免在 HTTP 上传中途擦 335KB web 把 tcpip 线程卡住导致超时。
+             * 只有整块内存不够时才回退到流式（流式在 web 段可能超时）。 */
+            if (hole < need) {
+                gs_byUserFile = NULL;
+            } else {
+                gs_byUserFile = (char *)ota_malloc_soft(need);
+            }
+        }
         if (NULL == gs_byUserFile) {
-            os_debug("gs_byUserFile os_malloc failed! need=%lu free=%u\r\n",
+            os_debug("gs_byUserFile buffer not used (large/stream) need=%lu free=%u largest=%u\r\n",
                      (unsigned long)(hs->pkt_len ? hs->pkt_len : 1),
-                     (unsigned)os_heap_free());
+                     (unsigned)os_heap_free(),
+                     (unsigned)os_heap_largest());
 #if OTA_STREAM_FALLBACK
             {
                 uint32_t magic = 0;
@@ -1161,7 +1226,7 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                     if (0 != upgrade_write_loader((const uint8_t *)payload, useful_len)) {
                         os_debug("upgrade_write_loader failed\r\n");
                     } else {
-                        writeLog("loader upgraded");
+                        log_event(LOG_TYPE_OP, LOG_MOD_SYS, "loader upgraded");
                         byOk = 1;
                     }
                 } else
@@ -1196,35 +1261,45 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                             if (crc_got != ldr.crc) {
                                 os_debug("fw upgrade: ldr crc mismatch\r\n");
                             } else {
-                                if (ldr.loader_len > 0 &&
-                                    0 != upgrade_write_loader(body, ldr.loader_len)) {
-                                    os_debug("upgrade_write_loader failed\r\n");
+                                uint8_t *loader_blob = body;
+
+                                body += ldr.loader_len;
+#if APP_DUAL_SLOT
+                                cur = ota_get_active_slot();
+                                if (cur == 1U) {
+                                    fw_sel = body;
+                                    fw_len = ldr.fw1_len;
                                 } else {
-                                    body += ldr.loader_len;
-                                    cur = ota_get_active_slot();
-                                    if (cur == 1U) {
-                                        fw_sel = body;
-                                        fw_len = ldr.fw1_len;
-                                    } else {
-                                        fw_sel = body + ldr.fw1_len;
-                                        fw_len = ldr.fw2_len;
+                                    fw_sel = body + ldr.fw1_len;
+                                    fw_len = ldr.fw2_len;
+                                }
+#else
+                                cur = 0;
+                                fw_sel = body;
+                                fw_len = ldr.fw1_len;
+#endif
+                                os_printf(KERN_REPORT"ldr OTA: active=APP%u stage=APP%u len=%lu\r\n",
+                                          (unsigned)(cur + 1U),
+                                          (unsigned)((cur == 1U) ? 1U : 2U),
+                                          (unsigned long)fw_len);
+                                /* 先写应用和 OTA 标志，再写 loader。
+                                 * 上次网页升级卡在 loader 写完之后：标志还是 0，
+                                 * 看门狗复位，新 loader 认为没有待安装的应用。 */
+                                if (0 != upgrade_write_fw_v2(fw_sel, fw_len)) {
+                                    os_debug("upgrade_write_fw_v2 failed\r\n");
+                                } else {
+                                    if (ldr.loader_len > 0 &&
+                                        0 != upgrade_write_loader(loader_blob, ldr.loader_len)) {
+                                        os_debug("upgrade_write_loader failed (app flag already set)\r\n");
                                     }
-                                    os_printf(KERN_REPORT"ldr OTA: active=APP%u stage=APP%u len=%lu\r\n",
-                                              (unsigned)(cur + 1U),
-                                              (unsigned)((cur == 1U) ? 1U : 2U),
-                                              (unsigned long)fw_len);
-                                    if (0 != upgrade_write_fw_v2(fw_sel, fw_len)) {
-                                        os_debug("upgrade_write_fw_v2 failed\r\n");
-                                    } else {
-                                        if (ldr.web_len > 0) {
-                                            if (0 != upgrade_web(body + ldr.fw1_len + ldr.fw2_len,
-                                                                 ldr.web_len)) {
-                                                os_debug("upgrade_web failed (fw meta already written)\r\n");
-                                            }
+                                    if (ldr.web_len > 0) {
+                                        if (0 != upgrade_web(body + ldr.fw1_len + ldr.fw2_len,
+                                                             ldr.web_len)) {
+                                            os_debug("upgrade_web failed (fw meta already written)\r\n");
                                         }
-                                        writeLog("fw upgrade ldr");
-                                        byOk = 1;
                                     }
+                                    log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade ldr");
+                                    byOk = 1;
                                 }
                             }
                         }
@@ -1273,7 +1348,7 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                                                      dual.web_len)) {
                                     os_debug("upgrade_web failed (fw meta already written)\r\n");
                                 }
-                                writeLog("fw upgrade dual");
+                                log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade dual");
                                 byOk = 1;
                             }
 #else
@@ -1284,7 +1359,7 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                                                      dual.web_len)) {
                                     os_debug("upgrade_web failed\r\n");
                                 }
-                                writeLog("fw upgrade dual");
+                                log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade dual");
                                 byOk = 1;
                             }
 #endif
@@ -1318,7 +1393,7 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                                 /* FW 元数据已落盘，仍重启让 boot 刷 APP；web 可下次单独补 */
                                 os_debug("upgrade_web failed (fw meta already written)\r\n");
                             }
-                            writeLog("fw upgrade");
+                            log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade");
                             byOk = 1;
                         }
 #else
@@ -1329,7 +1404,7 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
                             if (0 != upgrade_web((uint8 *)payload, stOtaHeader.web_len)) {
                                 os_debug("upgrade_web failed\r\n");
                             }
-                            writeLog("fw upgrade");
+                            log_event(LOG_TYPE_OP, LOG_MOD_SYS, "fw upgrade");
                             byOk = 1;
                         }
 #endif
@@ -1364,6 +1439,7 @@ uint8_t fw_upgrade(void *conn, char *webFile, int len)
             gs_hs[1] = NULL;
             ota_abort_heap_prepare();
             os_printf(KERN_ERROR"fw upgrade aborted (no reboot)\n");
+            log_event(LOG_TYPE_EXC, LOG_MOD_SYS, "fw upgrade failed");
         }
         } /* non-stream complete */
     }

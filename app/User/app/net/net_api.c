@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "net_api.h"
+#include "ethernetif.h"
 #include "lwip/netif.h"
 #include "lwip/ip_addr.h"
 
@@ -72,6 +73,12 @@ int net_is_up(void)
 int net_is_link_up(void)
 {
     return netif_is_link_up(&gnetif) ? 1 : 0;
+}
+
+int net_get_stats(uint32_t *rx_bytes, uint32_t *tx_bytes)
+{
+    ethernetif_get_stats(rx_bytes, tx_bytes);
+    return 0;
 }
 
 int net_parse_ipv4(const char *text, net_ipv4_t *out)

@@ -312,7 +312,22 @@ void FSMC_SRAM_Init(void)
 
 	FSMC_NORSRAMInit(&FSMC_NORSRAMInitStructure);  //初始化FSMC配置
 
-	FSMC_NORSRAMCmd(FSMC_Bank1_NORSRAM4, ENABLE);  // 使能BANK										  
+	FSMC_NORSRAMCmd(FSMC_Bank1_NORSRAM4, ENABLE);
+
+	/* Keep the LCD CS# deselected: it shares D0..D15/NOE/NWE with the PSRAM
+	 * and only CS separates them. demos/lcd later reconfigures this pin as
+	 * FSMC_NE3 inside LCD_Init(). */
+	{
+		GPIO_InitTypeDef lcd_cs;
+		RCC_AHB1PeriphClockCmd(LCD_CS_IDLE_GPIO_CLK, ENABLE);
+		lcd_cs.GPIO_Pin   = LCD_CS_IDLE_GPIO_PIN;
+		lcd_cs.GPIO_Mode  = GPIO_Mode_OUT;
+		lcd_cs.GPIO_OType = GPIO_OType_PP;
+		lcd_cs.GPIO_PuPd  = GPIO_PuPd_UP;
+		lcd_cs.GPIO_Speed = GPIO_Speed_50MHz;
+		GPIO_Init(LCD_CS_IDLE_GPIO_PORT, &lcd_cs);
+		GPIO_SetBits(LCD_CS_IDLE_GPIO_PORT, LCD_CS_IDLE_GPIO_PIN);
+	}  // 使能BANK										  
 											
 }
 	  		

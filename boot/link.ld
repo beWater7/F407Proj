@@ -9,7 +9,7 @@ ENTRY(Reset_Handler)
 
 MEMORY
 {
-  FLASH (rx)   : ORIGIN = 0x08000000, LENGTH = 32K      /* 与 loader_meta.h / iap.h BOOT_FLASH_SIZE 一致 */
+  FLASH (rx)   : ORIGIN = 0x08000000, LENGTH = 16K      /* 扇区 0。扇区 1 是直烧标记，不能链进来 */
   RAM   (xrw)  : ORIGIN = 0x2001C000, LENGTH = 16K      /* 高端 SRAM，避开 loader 区 */
 }
 

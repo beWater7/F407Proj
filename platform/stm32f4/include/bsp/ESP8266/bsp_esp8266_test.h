@@ -73,6 +73,19 @@ void ESP8266_ProcessPendingWifiReconfig(void);
 void ESP8266_WifiScan(void);
 void ESP8266_WifiStatus(void);
 
+/* 与 drv_esp8266.h 里的 esp8266_ap_t 布局一致。驱动文件不包含 drv 头，避免两份 wifi 状态枚举撞车。 */
+typedef struct {
+    char ssid[33];
+    int8_t rssi;
+    uint8_t ecn;
+    uint8_t channel;
+} esp8266_ap_t;
+
+void ESP8266_RequestWifiScan(void);
+void ESP8266_ProcessPendingWifiScan(void);
+const char *ESP8266_WifiScanStateStr(void);
+unsigned ESP8266_WifiScanCopy(esp8266_ap_t *out, unsigned max, char *err, unsigned err_len);
+
 /* 天气获取：周期调度（recv task 轮询）+ 失败退避重试 + 统计 */
 void ESP8266_WeatherPoll(void);
 void ESP8266_WeatherStats(uint32_t *ok, uint32_t *fail, uint32_t *last_ok_ms);

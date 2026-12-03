@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include "os_debug.h"
 #include "typedef.h"
+#include "flash_map.h"
 
 /* ���º궨�����־�����Ҫ��㻻 */
 
@@ -19,7 +20,8 @@
 
 
 /* Flash�������壬STM32F401CCU6��256KB������ʹ�õ�оƬ�޸� ��ǰ�豸ΪF407ZGT6 1M*/
-/* Base address of the Flash sectors */ 
+/* Base address of the Flash sectors。flash_map.h 已定义时不再重复。 */
+#ifndef ADDR_FLASH_SECTOR_0
 #define ADDR_FLASH_SECTOR_0     ((uint32_t)0x08000000) /* Base address of Sector 0, 16 Kbytes   */
 #define ADDR_FLASH_SECTOR_1     ((uint32_t)0x08004000) /* Base address of Sector 1, 16 Kbytes   */
 #define ADDR_FLASH_SECTOR_2     ((uint32_t)0x08008000) /* Base address of Sector 2, 16 Kbytes   */
@@ -34,23 +36,20 @@
 #define ADDR_FLASH_SECTOR_11    ((uint32_t)0x080E0000) /* Base address of Sector 11, 128 Kbytes */
 
 #define ADDR_FLASH_SECTOR_12     ((uint32_t)0x08100000) /* Base address of Sector 12, 16 Kbytes  */
+#endif /* ADDR_FLASH_SECTOR_0 */
 
 
-/* Bootloader��APP �������壬���ݸ��������޸� */
-#define BOOT_START_ADDR			0x08000000		  // FLASH_START_ADDR
-#define BOOT_FLASH_SIZE			0x8000			  // 32K
-#define APP_START_ADDR			(BOOT_START_ADDR + BOOT_FLASH_SIZE)  //��һ���̼�λ��
-#define APP_FLASH_SIZE			0x40000           //256k
-#define APP_END_ADDR            APP_START_ADDR + APP_FLASH_SIZE
+/* 槽地址和长度在 flash_map.h，由 menuconfig 决定单槽还是双槽 */
+#define BOOT_START_ADDR			0x08000000
+#define BOOT_FLASH_SIZE			0x4000 /* 扇区 0。扇区 1 是直烧标记，APP 仍从 0x08008000 起 */
+#define APP_START_ADDR			APP1_FLASH_BASE
+#define APP_END_ADDR            (APP_START_ADDR + APP_FLASH_SIZE)
 
-#define APP2_START_ADDR         0x08060000        //��ʼ��ַ + 1K(header) 
-#define UPGRADE_CTRL_ADDR       0x080a0000
+#define APP2_START_ADDR         APP2_FLASH_BASE
+#define UPGRADE_CTRL_ADDR       PART_RES_BASE
 
-
-// #define APP1_ADDRESS ADDR_FLASH_SECTOR_0 + 0x00008000 //0x08000000
-// #define APP2_ADDRESS ADDR_FLASH_SECTOR_7
-#define APP1_ADDRESS     (ADDR_FLASH_SECTOR_0 + BOOT_FLASH_SIZE)
-#define APP2_ADDRESS      ADDR_FLASH_SECTOR_7
+#define APP1_ADDRESS     APP1_FLASH_BASE
+#define APP2_ADDRESS     APP2_FLASH_BASE
 
 #define FLAG_ADDRESS ADDR_FLASH_SECTOR_11 + 124*1024   //�̼�д����ɺ��ڸõ�ַд���־λ,sector12û����ȡ�����ݣ��ᱻ����
 #define FW_WRITTEN_FLAG   ((uint32_t)0x00000017)
@@ -207,7 +206,11 @@ void print_string(char* x) {
 #define MAIN_APP  1
 #define DUAL_APP  2
 
+#if APP_DUAL_SLOT
 #define OTA_MODE  DUAL_APP
+#else
+#define OTA_MODE  MAIN_APP
+#endif
 
 #define OTA_REGION_SPI_FLASH  1
 

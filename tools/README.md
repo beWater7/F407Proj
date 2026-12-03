@@ -165,7 +165,7 @@ make +web
 | 脚本 | 干什么 |
 |------|--------|
 | `vmware-usb-autoconnect.ps1` | 在 **Windows 主机** 改 VMware `.vmx`，开机/插上后自动把 USB 网口、DAP、CH340 连进 Ubuntu |
-| `vm-dev-setup.sh` | 进 Ubuntu 后跑一次：等 USB、给 RTL8153 配 `192.168.137.10/24`（不抢默认路由）、检查串口/DAP 权限 |
+| `vm-dev-setup.sh` | 本机 Linux 或 Ubuntu 虚拟机：给 RTL8153 配 `192.168.137.10/24`（有 nmcli 用它，否则用 ip/ifconfig，不抢默认路由）、检查串口/DAP 权限 |
 | `fix-cmsis-dap-udev.sh` | 一次性写 udev，免 sudo 用 DAP |
 
 说明见 `../localtools/VM-DEV-SETUP.md`。

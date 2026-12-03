@@ -7,7 +7,7 @@
  *     （osHal、flashMng、dts、shell 的 USART 初始化）
  *   - 不共用 app/User/app/main.c 与 shell_control.c，所以这里的启动链更短
  *
- * 烧录到内部 Flash APP1（0x08008000, 256KB），直接顶替产品固件；
+ * 烧录到内部 Flash APP1（0x08008000, 352KB），直接顶替产品固件；
  * 恢复产品版重烧 dist/upg.bin 即可。
  */
 

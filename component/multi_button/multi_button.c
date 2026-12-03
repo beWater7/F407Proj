@@ -280,7 +280,7 @@ void button_stop(Button* handle)
 }
 
 /**
-  * @brief  Background ticks, timer repeat invoking interval 5ms
+  * @brief  Background ticks, timer repeat invoking interval TICKS_INTERVAL ms
   * @param  None
   * @retval None
   */

@@ -300,7 +300,9 @@ void internal_flash_read(uint32_t addr, uint8_t *buf, uint32_t size)
     CUSTOM_ASSERT(NULL == buf, return);
     CUSTOM_ASSERT(size <= 0, return);
 
-    if ((addr < ADDR_FLASH_SECTOR_7) || (addr + size > ADDR_FLASH_SECTOR_12))
+    /* 下界是扇区 1。直烧标记在 0x08004000。扇区 0 是 boot，不从这里读。
+     * 用扇区 2 当起点会把标记判成越界，函数直接返回且不改 buf。 */
+    if ((addr < ADDR_FLASH_SECTOR_1) || (addr + size > ADDR_FLASH_SECTOR_12))
     {
         os_debug("read outrange flash! addr=0x%08x, size=%lu\n", addr, size);
         return;
@@ -411,6 +413,13 @@ void internal_flash_write(uint32_t addr, uint8_t *buf, uint32_t size)
     {
         uint32_t aligned_addr = addr & ~0x3;  // 4??????
         uint32_t word = *(__IO uint32_t*)aligned_addr;
+        static uint16_t feed_div;
+
+        /* 片内编程会卡住取指，空闲任务喂不了看门狗。大约每 1KB 喂一次。 */
+        if (++feed_div == 256u) {
+            feed_div = 0;
+            IWDG->KR = 0xAAAAU;
+        }
 
         uint8_t offset = addr & 0x3; // ????????Word???????
         while (offset < 4 && size > 0)
@@ -526,6 +535,7 @@ void internal_flash_erase(uint32_t addr)
     /* app 传入 FLASH_Sector_x；loader 传入字节地址。>= Flash 基址则先换算扇区号 */
     uint32_t sector = (addr >= ADDR_FLASH_SECTOR_0) ? GetSector(addr) : addr;
 
+    IWDG->KR = 0xAAAAU;
     FLASH_Unlock();
     FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_OPERR  | FLASH_FLAG_WRPERR |
                  FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);

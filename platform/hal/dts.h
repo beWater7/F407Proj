@@ -95,6 +95,8 @@ void dts_load_default(void);
 int  dts_load_flash(uint32_t addr);
 /* 绑定给定 blob(通常为内置静态表) */
 int  dts_load_static(const uint8_t *blob, uint32_t len);
+/* 改绑固件内置表，并写入 SPI 主槽。内容相同则不擦。 */
+int  dts_install_builtin(void);
 
 /* ---- 查询 ---- */
 const dts_ctx_t     *dts_ctx(void);

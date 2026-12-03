@@ -494,11 +494,24 @@ void SystemInit(void)
   /* Set HSION bit */
   RCC->CR |= (uint32_t)0x00000001;
 
-  /* Reset CFGR register */
+  /* Wait for HSI.  The APP is jumped into from the loader; SystemInit() must
+   * also be safe when PLL/HSE are already running. */
+  while ((RCC->CR & RCC_CR_HSIRDY) == 0) {
+  }
+
+  /* Reset CFGR register (switch SYSCLK to HSI) */
   RCC->CFGR = 0x00000000;
 
   /* Reset HSEON, CSSON and PLLON bits */
   RCC->CR &= (uint32_t)0xFEF6FFFF;
+
+  /* PLLCFGR is write-protected while the PLL is on.  The boot -> loader -> APP
+   * chain calls SystemInit() multiple times without a chip reset; wait for the
+   * old PLL/HSE to really stop so the new configuration takes effect. */
+  while ((RCC->CR & RCC_CR_PLLRDY) != 0) {
+  }
+  while ((RCC->CR & RCC_CR_HSERDY) != 0) {
+  }
 
   /* Reset PLLCFGR register */
   RCC->PLLCFGR = 0x24003010;
@@ -516,6 +529,10 @@ void SystemInit(void)
   /* Configure the System clock source, PLL Multiplier and Divider factors, 
      AHB/APBx prescalers and Flash settings ----------------------------------*/
   SetSysClock();
+
+  /* Keep SystemCoreClock in sync with the actual RCC state.  FreeRTOS/SysTick
+   * and timeout code use this variable. */
+  SystemCoreClockUpdate();
 
   /* VTOR ?????????????? APP1(0x08008000)/APP2(0x08060000) ??????
    * ???? APP_DATA_BASE?? APP2 ???????? APP1?????????? */

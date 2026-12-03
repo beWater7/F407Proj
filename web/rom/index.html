@@ -5,26 +5,28 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>F407 ROM</title>
 <style>
-:root { --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --mut:#94a3b8; --acc:#22d3ee; --ok:#34d399; --bad:#f87171; }
-*{box-sizing:border-box} body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
-.wrap{max-width:42rem;margin:0 auto;padding:1.25rem}
-h1{font-size:1.25rem;margin:0 0 .35rem}
-.badge{display:inline-block;background:#334155;color:var(--acc);font-size:.75rem;padding:.15rem .5rem;border-radius:999px}
-.hint{color:var(--mut);font-size:.85rem;margin:.4rem 0 1rem}
-.card{background:var(--card);border-radius:.75rem;padding:1rem;margin:0 0 .75rem}
+:root { --bg:#070b14; --card:rgba(16,24,38,.9); --line:rgba(148,163,184,.16); --fg:#e8eef8; --mut:#93a0b8; --acc:#7dd3fc; --ok:#34d399; --bad:#f87171; }
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 "Segoe UI","PingFang SC","Noto Sans SC",sans-serif;color:var(--fg);background:radial-gradient(700px 320px at 0 0,rgba(56,189,248,.16),transparent 60%),var(--bg)}
+.wrap{max-width:40rem;margin:0 auto;padding:1.6rem 1rem 2.4rem}
+h1{font-size:1.6rem;letter-spacing:-.03em;margin:0 0 .4rem}
+.badge{display:inline-block;border:1px solid var(--line);color:var(--acc);font-size:.75rem;padding:.15rem .55rem;border-radius:999px}
+.hint{color:var(--mut);font-size:.85rem;margin:.6rem 0 1rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:1rem 1rem 1.1rem;margin:0 0 .8rem;box-shadow:0 16px 40px rgba(0,0,0,.22)}
 h2{margin:0 0 .6rem;font-size:1rem;color:var(--acc)}
 .pw-wrap{display:flex;gap:.4rem;align-items:stretch}
-.pw-wrap input{flex:1;min-width:0}
-.pw-wrap .eye{width:auto;flex:none;padding:.55rem .75rem;background:#475569;color:#fff}
-label,input,button,pre{display:block;width:100%}
-input[type=file]{margin:.35rem 0 .6rem;color:var(--mut)}
-button{border:0;border-radius:.5rem;padding:.55rem;font-weight:700;cursor:pointer;background:linear-gradient(90deg,#2563eb,#06b6d4);color:#fff}
-button.orange{background:linear-gradient(90deg,#ea580c,#ef4444)}
-.pw-wrap .eye{width:auto;flex:none;padding:.55rem .75rem;background:#475569;color:#fff;font-weight:400}
-pre{background:#0b1220;padding:.6rem;border-radius:.4rem;font-size:.8rem;overflow:auto;min-height:2.2rem;white-space:pre-wrap}
-.meta{display:flex;gap:1rem;flex-wrap:wrap;color:var(--mut);font-size:.85rem;margin-bottom:.75rem}
-.bar{height:.4rem;background:#334155;border-radius:9px;overflow:hidden;margin:.4rem 0}
-.bar>i{display:block;height:100%;width:0;background:var(--acc)}
+.pw-wrap input{flex:1;min-width:0;margin:0}
+.pw-wrap .eye{width:auto;flex:none;padding:.55rem .75rem;background:rgba(2,6,16,.45);color:var(--fg);font-weight:400}
+label{color:var(--mut);font-size:.8rem}
+input,button,pre{display:block;width:100%}
+input{margin:.3rem 0 .7rem;padding:.6rem .7rem;border:1px solid var(--line);border-radius:12px;background:rgba(2,6,16,.45);color:var(--fg)}
+input[type=file]{margin:.35rem 0 .6rem;color:var(--mut);border:0;background:transparent;padding:0}
+button{border:0;border-radius:12px;padding:.65rem;font-weight:700;cursor:pointer;color:#041018;background:linear-gradient(90deg,#7dd3fc,#38bdf8)}
+button.orange{color:#1c1003;background:linear-gradient(90deg,#fcd34d,#fb923c)}
+pre{background:rgba(2,6,16,.55);padding:.7rem;border-radius:12px;font-size:.8rem;overflow:auto;min-height:2.2rem;white-space:pre-wrap}
+.meta{display:flex;gap:1rem;flex-wrap:wrap;color:var(--mut);font-size:.85rem;margin-bottom:.9rem}
+.bar{height:.35rem;background:rgba(148,163,184,.18);border-radius:99px;overflow:hidden;margin:.5rem 0}
+.bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#38bdf8,#a78bfa)}
 </style>
 </head>
 <body>
@@ -69,21 +71,71 @@ pre{background:#0b1220;padding:.6rem;border-radius:.4rem;font-size:.8rem;overflo
       <button class="orange" type="submit">升级并重启</button>
     </form>
     <div class="bar"><i id="fwBar"></i></div>
-    <pre id="fwOut">请上传 genUpgBin.py 生成的 upg.bin</pre>
+    <pre id="fwOut">请上传 upg.bin。传完后设备会重启，页面断开是正常现象。</pre>
     <p id="otaOut" style="color:var(--mut);font-size:12px">读取升级状态…</p>
   </div>
 </div>
 <script>
 function xhrPost(url, body, ct, bar, onDone) {
   var x = new XMLHttpRequest();
+  var sent = false;
   x.open('POST', url, true);
   if (ct) x.setRequestHeader('Content-Type', ct);
   x.upload.onprogress = function (e) {
     if (e.lengthComputable) bar.style.width = (100 * e.loaded / e.total).toFixed(1) + '%';
   };
-  x.onload = function () { onDone(null, x.status, x.responseText); };
-  x.onerror = function () { onDone(new Error('network')); };
+  x.upload.onload = function () { sent = true; };
+  x.onload = function () { onDone(null, x.status, x.responseText, sent); };
+  x.onerror = function () { onDone(sent ? null : new Error('network'), 0, '', sent); };
   x.send(body);
+}
+function otaSentence(d) {
+  if (!d || !d.active_app) return '升级状态读取失败';
+  var running = 'APP' + d.active_app;
+  var where = (d.dual === 0)
+    ? ('当前是单槽，正在运行 ' + running + '。这次升级会覆盖这一份。')
+    : ('当前运行 ' + running + '。这次升级写入 APP' + d.target_slot + '。若新程序起不来，仍可回到 ' + running + '。');
+  var last = d.staging_len ? ('上次暂存 ' + d.staging_len + ' 字节。') : '还没有暂存过升级包。';
+  return where + last;
+}
+function refreshOta() {
+  return fetch('/protocol/system/ota', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+    var d = (j && j.data) ? j.data : {};
+    var el = document.getElementById('otaOut');
+    var text = otaSentence(d);
+    if (el) el.textContent = text;
+    return text;
+  });
+}
+function waitBack(el) {
+  show(el, true, '固件已交给设备。它会写入存储并重启，网页会断开一会儿，这不是失败。');
+  var n = 0;
+  var tick = function () {
+    n += 1;
+    fetch('/protocol/system/info', { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw new Error('http');
+      return r.json();
+    }).then(function () {
+      return new Promise(function (resolve, reject) {
+        setTimeout(function () {
+          fetch('/protocol/system/info', { cache: 'no-store' }).then(function (r) {
+            if (!r.ok) throw new Error('http');
+            resolve();
+          }).catch(reject);
+        }, 3000);
+      });
+    }).then(function () { return refreshOta(); }).then(function (hint) {
+      show(el, true, '设备已重新上线。' + (hint || ''));
+    }).catch(function () {
+      if (n >= 40) {
+        show(el, false, '还没有连上设备。请确认板子已经起来，然后刷新页面再看当前槽位。');
+        return;
+      }
+      show(el, true, '设备正在重启… 连接断开是预期现象（' + n + '）');
+      setTimeout(tick, 2000);
+    });
+  };
+  setTimeout(tick, 6000);
 }
 function show(el, ok, text) {
   el.style.color = ok ? 'var(--ok)' : 'var(--bad)';
@@ -95,17 +147,7 @@ fetch('/protocol/system/info').then(function (r) { return r.json(); }).then(func
   if (d.systime) document.getElementById('tm').textContent = d.systime;
 }).catch(function () {});
 
-/* 升级状态:当前运行槽 / 目标槽 */
-fetch('/protocol/system/ota').then(function (r) { return r.json(); }).then(function (j) {
-  var d = (j && j.data) ? j.data : {};
-  var el = document.getElementById('otaOut');
-  if (!el) return;
-  if (!d.active_app) { el.textContent = '升级状态读取失败'; return; }
-  el.textContent = '当前运行 APP' + d.active_app + '，升级写入 APP' +
-    d.target_slot + '（回滚槽） ｜ 上次升级 ' +
-    (d.staging_len ? d.staging_len + 'B crc=' + (d.staging_crc32 >>> 0).toString(16)
-                   : '未检测到');
-}).catch(function () {});
+refreshOta().catch(function () {});
 function wifiRefresh() {  fetch('/protocol/wifi/config').then(function (r) { return r.json(); }).then(function (j) {
     var d = (j && j.data) ? j.data : {};
     if (d.ssid != null) {
@@ -173,9 +215,16 @@ document.getElementById('fFw').onsubmit = function (e) {
   if (!f) return;
   document.getElementById('fwOut').textContent = '上传中… ' + f.name;
   xhrPost('/protocol/system/upgrade?totalSize=' + f.size, f, 'application/octet-stream',
-    document.getElementById('fwBar'), function (err, st, t) {
-      if (err) return show(document.getElementById('fwOut'), false, String(err));
-      show(document.getElementById('fwOut'), st >= 200 && st < 300, t || ('HTTP ' + st + '，设备即将重启'));
+    document.getElementById('fwBar'), function (err, st, t, sent) {
+      if (err) return show(document.getElementById('fwOut'), false, '升级没有完成：网络中断');
+      var rejected = false;
+      try {
+        var j = t ? JSON.parse(t) : null;
+        if (j && j.status && j.status !== 200) rejected = true;
+      } catch (e) {}
+      if (rejected) return show(document.getElementById('fwOut'), false, t);
+      if (st >= 200 && st < 300 || sent) return waitBack(document.getElementById('fwOut'));
+      show(document.getElementById('fwOut'), false, t || ('HTTP ' + st));
     });
 };
 </script>

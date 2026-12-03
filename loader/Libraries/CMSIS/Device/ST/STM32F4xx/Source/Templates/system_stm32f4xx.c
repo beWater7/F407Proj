@@ -490,11 +490,26 @@ void SystemInit(void)
   /* Set HSION bit */
   RCC->CR |= (uint32_t)0x00000001;
 
-  /* Reset CFGR register */
+  /* Wait for HSI.  At power-on it is already stable, but the SRAM loader is
+   * jumped into with the PLL running; SystemInit() must also work there. */
+  while ((RCC->CR & RCC_CR_HSIRDY) == 0) {
+  }
+
+  /* Reset CFGR register (switch SYSCLK to HSI) */
   RCC->CFGR = 0x00000000;
 
   /* Reset HSEON, CSSON and PLLON bits */
   RCC->CR &= (uint32_t)0xFEF6FFFF;
+
+  /* SystemInit() is not only called from reset: the boot jumps to the SRAM
+   * loader, whose Reset_Handler calls it again with PLL/HSE already running.
+   * PLLCFGR is write-protected while the PLL is on, so writing it too early
+   * silently leaves the clock different from what RCC_GetClocksFreq() reports;
+   * USART then gets a wrong BRR.  Wait until PLL/HSE are really off. */
+  while ((RCC->CR & RCC_CR_PLLRDY) != 0) {
+  }
+  while ((RCC->CR & RCC_CR_HSERDY) != 0) {
+  }
 
   /* Reset PLLCFGR register */
   RCC->PLLCFGR = 0x24003010;
@@ -512,6 +527,11 @@ void SystemInit(void)
   /* Configure the System clock source, PLL Multiplier and Divider factors, 
      AHB/APBx prescalers and Flash settings ----------------------------------*/
   SetSysClock();
+
+  /* The ST template leaves SystemCoreClock at its compile-time value.  The
+   * boot/loader SysTick and the YMODEM DWT timeouts use that variable; if HSE
+   * fell back to HSI they would be off by 10x.  Refresh it from RCC. */
+  SystemCoreClockUpdate();
 
   /* Configure the Vector Table location add offset address ------------------*/
 #ifdef VECT_TAB_SRAM

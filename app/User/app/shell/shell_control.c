@@ -10,6 +10,9 @@
 ************************************************/
 #include "shell_control.h"
 #include "net_api.h"
+#include "lwip/api.h"
+#include "lwip/err.h"
+#include "lwip/dns.h"
 #include "safe_utils.h"
 #include "devConfig.h"
 #include "os_mutex.h"
@@ -36,6 +39,8 @@
 extern SYS_THREAD_INFO_T sys_handle_info;
 extern uint8_t byUseBinary;
 extern void partition_info_show(void);
+/* loader_up.c: 把 APP 内置的 loader blob 写回 SPI（无 SWD 修复 loader 用） */
+extern void loaderup_cmd(void *arg);
 /************************************************
 	??????
 ************************************************/
@@ -646,7 +651,7 @@ void sys_hex_dump(void *arg)
     if(argc < 4)
     {
         printk("\r\nusage: hex_dump <part> <offset> <len>\r\n"
-               "  part: 0=loader 1=loader_bk 2=app1 3=app2 4=ota 5=log 6=web 7=config 8=custom 9=media\r\n"
+               "  part: 0=loader 1=loader_bk 2=app 3=ota 4=log 5=web 6=config 7=custom 8=media\r\n"
                "  eg:   hex_dump 9 0 64\r\n");
         printk("%s", SHELL_PROMPT);
         return;
@@ -757,6 +762,29 @@ static void sys_dht11(void *arg)
 }
 #endif
 
+static void sys_dns(void *arg)
+{
+    char *argv[2] = {0};
+    int argc = cmdline_strtok((char *)arg, argv, 2);
+
+    if (argc < 2) {
+        printk("dns0=%s dns1=%s\r\n",
+               ipaddr_ntoa(dns_getserver(0)),
+               ipaddr_ntoa(dns_getserver(1)));
+        printk("usage: dns <ip>   e.g. dns 192.168.137.1\r\n");
+        return;
+    }
+    {
+        ip_addr_t d;
+        if (ipaddr_aton(argv[1], &d) == 0) {
+            printk("dns: invalid ip %s\r\n", argv[1]);
+        } else {
+            dns_setserver(0, &d);
+            printk("dns0=%s\r\n", ipaddr_ntoa(dns_getserver(0)));
+        }
+    }
+}
+
 void sys_ping(void *arg)
 {
     char* argv[4] = {0};
@@ -768,7 +796,7 @@ void sys_ping(void *arg)
     argc = cmdline_strtok((char*)arg, argv, 4);
 
     if (argc < 2) {
-        printk("usage: ping <ip> [count]\r\n");
+        printk("usage: ping <ip|hostname> [count]\r\n");
         printk("  ping 192.168.137.1\r\n");
         printk("  ping 192.168.137.1 8\r\n");
         goto end;
@@ -786,8 +814,12 @@ void sys_ping(void *arg)
     }
 
     if (ipaddr_aton(ip_address, &ping_target) == 0) {
-        printk("ping: invalid IP address: %s\r\n", ip_address);
-        goto end;
+        err_t derr = netconn_gethostbyname(ip_address, &ping_target);
+        if (derr != ERR_OK) {
+            printk("ping: cannot resolve %s (err=%d)\r\n", ip_address, (int)derr);
+            goto end;
+        }
+        printk("PING %s (%s)\r\n", ip_address, ipaddr_ntoa(&ping_target));
     }
 
     printk("\r\n");
@@ -951,7 +983,9 @@ void shell_conteol_register(void)
 	shell_register_command("clearLog", sys_clear_log);
 	shell_register_command("setWeb", sysSetWeb);
 	shell_register_command("ping", sys_ping);
+    shell_register_command("dns", sys_dns);
 	shell_register_command("dts", sys_dts);
+	shell_register_command("loaderup", loaderup_cmd);
 #if defined(CONFIG_APP_ESP8266)
 	shell_register_command("wifi", sys_wifi);
 	shell_register_command("wifi_scan", sys_wifi);

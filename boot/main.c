@@ -7,7 +7,7 @@
  *
  * 加载顺序（每个源都做 CRC32 + 尺寸校验）：
  *   1. SPI NOR  PART_LOADER      （固定主源，SPI 正常时永远用它）
- *   2. 内部Flash LOADER_BACKUP_ADDR（SWD 直烧的 loader 存这里，SPI 损坏时兜底）
+ *   2. SPI NOR  PART_LOADER_BK   （主份头或 CRC 坏了再读这份）
  *   3. UART XMODEM-CRC           （兜底：接收 [loader_header_t][loader.bin]）
  *   4. fail-safe：直接跳内部 Flash 合法 APP1/APP2
  *   5. 全部失败：死循环等待 XMODEM
@@ -25,6 +25,11 @@
 #include "bsp_led.h"
 #include "crc.h"
 #include "loader_meta.h"
+#include "flash_map.h"
+#include "reset_reason.h"
+
+#define APP1_ADDRESS        APP1_FLASH_BASE
+#define APP2_ADDRESS        APP2_FLASH_BASE
 
 /* 与 flash_manage.h 的 PartitionHeader 一致。
  * 管理头扇区里按 16 字节追加，读 seq 最大且 CRC 通过的那条。
@@ -33,10 +38,6 @@
 #define PART_HEADER_SIZE    0x1000u
 #define PART_HDR_REC        16u
 #define PART_HDR_LEGACY_CRC 8u
-
-#define APP1_ADDRESS        0x08008000u
-#define APP2_ADDRESS        0x08060000u
-#define APP_FLASH_SIZE      0x40000u
 
 typedef void (*jump_cb)(void);
 
@@ -103,9 +104,15 @@ static int app_image_valid(uint32_t app_addr)
     uint32_t msp;
     uint32_t reset;
 
+#if APP_DUAL_SLOT
     if ((app_addr != APP1_ADDRESS) && (app_addr != APP2_ADDRESS)) {
         return 0;
     }
+#else
+    if (app_addr != APP1_ADDRESS) {
+        return 0;
+    }
+#endif
     msp = *(volatile uint32_t *)app_addr;
     reset = *(volatile uint32_t *)(app_addr + 4u);
 
@@ -116,7 +123,7 @@ static int app_image_valid(uint32_t app_addr)
         return 0;
     }
     reset &= ~1u;
-    if (reset < app_addr || reset >= (app_addr + APP_FLASH_SIZE)) {
+    if (reset < app_addr || reset >= (app_addr + APP_SLOT_SIZE(app_addr))) {
         return 0;
     }
     return 1;
@@ -144,6 +151,7 @@ static void jump_to_loader(void)
     __DSB();
     __ISB();
     __set_MSP(msp);
+    __ISB();
     ((jump_cb)pc)();
     while (1) {}
 }
@@ -159,6 +167,7 @@ static void jump_app(uint32_t app_addr)
     __DSB();
     __ISB();
     __set_MSP(msp);
+    __ISB();
     ((jump_cb)pc)();
     while (1) {}
 }
@@ -266,32 +275,6 @@ static int loader_load_from_spi(uint32_t spi_base)
     printf("[boot] SPI 0x%06lx: loader ver=0x%08lx size=%lu used=%lu crc ok\n",
            (unsigned long)spi_base, (unsigned long)lh.version,
            (unsigned long)lh.size, (unsigned long)used_sz);
-    return 0;
-}
-
-/* 从内部 Flash 备份区读 loader（loader_header_t 直接位于 addr） */
-static int loader_load_from_flash(uint32_t addr)
-{
-    loader_header_t lh;
-    uint32_t crc;
-
-    memcpy(&lh, (const void *)addr, sizeof(lh));
-    if (lh.magic != LOADER_HDR_MAGIC || lh.size == 0u || lh.size > LOADER_MAX_SIZE) {
-        printf("[boot] internal 0x%08lx: loader hdr bad magic=0x%08lx "
-               "exp=0x%08lx size=%lu\n",
-               (unsigned long)addr,
-               (unsigned long)lh.magic, (unsigned long)LOADER_HDR_MAGIC,
-               (unsigned long)lh.size);
-        return -1;
-    }
-    memcpy((void *)LOADER_RAM_BASE, (const void *)(addr + sizeof(lh)), lh.size);
-    crc = crc32_checksum((const uint8_t *)LOADER_RAM_BASE, lh.size);
-    if (crc != lh.crc32) {
-        printf("[boot] internal 0x%08lx: crc fail\n", (unsigned long)addr);
-        return -1;
-    }
-    printf("[boot] internal 0x%08lx: loader ver=0x%08lx size=%lu crc ok\n",
-           (unsigned long)addr, (unsigned long)lh.version, (unsigned long)lh.size);
     return 0;
 }
 
@@ -441,13 +424,21 @@ static int xmodem_receive_loader(uint8_t *dst, uint32_t *out_size)
 /* boot is the first code that runs after ANY reset, so reading RCC_CSR here
  * tells us who reset the board last time. Read+clear so the next reset is
  * not confused with this one.
- * FLASH_OPTCR bit0 = IWDG mode: 1 = software (only app arms it),
- *                              0 = hardware (armed at power-on, cannot be
- *                                  disabled -> boot/loader hang also resets). */
+ * FLASH_OPTCR bit5 (WDG_SW) = IWDG mode: 1 = software (only app arms it),
+ *                                         0 = hardware (armed at power-on,
+ *                                         cannot be disabled -> boot/loader
+ *                                         hang also resets).
+ * 注意 bit0 是 OPTLOCK（选项字节锁，正常启动后恒为 1），不能拿来判断模式。 */
 static void report_reset_reason(void)
 {
     uint32_t csr = RCC->CSR;
-    uint32_t iwdg_sw = FLASH->OPTCR & 0x1u;
+    uint32_t iwdg_sw = (FLASH->OPTCR & FLASH_OPTCR_WDG_SW) ? 1u : 0u;
+    reset_record_t rec;
+    char s_last[32];
+    char s_prev[32];
+
+    /* 上一次启动写进备份寄存器的历史（VBAT 有电才有效） */
+    reset_record_read(&rec);
 
     printf("[boot] RST:");
     if (csr & RCC_CSR_LPWRRSTF) { printf(" LPWR"); }
@@ -457,9 +448,20 @@ static void report_reset_reason(void)
     if (csr & RCC_CSR_PORRSTF)  { printf(" POR");  }
     if (csr & RCC_CSR_PADRSTF)  { printf(" NRST"); }
     if (csr & RCC_CSR_BORRSTF)  { printf(" BOR");  }
-    if ((csr & 0xFE000000u) == 0u) { printf(" none"); }
+    if ((csr & RESET_FLAG_MASK) == 0u) { printf(" none"); }
     printf(" | IWDG=%s\n", iwdg_sw ? "SW" : "HW");
 
+    if (rec.valid) {
+        reset_reason_str(rec.last_csr, s_last, sizeof(s_last));
+        reset_reason_str(rec.prev_csr, s_prev, sizeof(s_prev));
+        printf("[boot] hist: prev=RST %s | before=RST %s | boots=%lu\n",
+               s_last, s_prev, (unsigned long)rec.boot_count);
+    } else {
+        printf("[boot] hist: empty (VBAT lost or first boot)\n");
+    }
+
+    /* 先落盘再清标志：清完 RCC_CSR 就再也读不回来了 */
+    reset_record_write(csr);
     RCC->CSR |= RCC_CSR_RMVF;
 }
 
@@ -482,10 +484,17 @@ int main(void)
     DelayMs(200);
 
     printf("[boot] spi flash id=0x%06lx\n", (unsigned long)SPI_FLASH_ReadID());
-    printf("[boot] ROM: app1@0x%08lx app2@0x%08lx\n",
-           (unsigned long)APP1_ADDRESS, (unsigned long)APP2_ADDRESS);
-    printf("[boot] loader: spi blob@0x%06lx | flash bk@0x%08lx | xmodem\n",
-           (unsigned long)LOADER_SPI_ACTIVE_BASE, (unsigned long)LOADER_BACKUP_ADDR);
+#if APP_DUAL_SLOT
+    printf("[boot] ROM: dual app1@0x%08lx/%lu app2@0x%08lx/%lu\n",
+           (unsigned long)APP1_ADDRESS, (unsigned long)APP1_FLASH_SIZE,
+           (unsigned long)APP2_ADDRESS, (unsigned long)APP2_FLASH_SIZE);
+#else
+    printf("[boot] ROM: single app@0x%08lx size=%lu\n",
+           (unsigned long)APP1_ADDRESS, (unsigned long)APP_FLASH_SIZE);
+#endif
+    printf("[boot] loader: spi@0x%06lx | spi bk@0x%06lx | xmodem\n",
+           (unsigned long)LOADER_SPI_ACTIVE_BASE,
+           (unsigned long)LOADER_SPI_BACKUP_BASE);
 
     /* 1) SPI 主 loader：固定加载，失败重试 3 次（坏 CRC 可能是读到一半） */
     printf("[boot] 1) SPI PART_LOADER\n");
@@ -496,11 +505,14 @@ int main(void)
         }
         DelayMs(50);
     }
-    /* 2) 内部 Flash 备份：SWD 直烧的 loader 存这里，SPI 损坏时兜底 */
-    printf("[boot] 2) internal flash backup\n");
-    if (loader_load_from_flash(LOADER_BACKUP_ADDR) == 0) {
-        LED_GREEN;
-        jump_to_loader();
+    /* 2) SPI 备份。和主份不在同一段，主份写到一半时这份还是上一份好的。 */
+    printf("[boot] 2) SPI PART_LOADER_BK\n");
+    for (i = 0; i < 3; i++) {
+        if (loader_load_from_spi(LOADER_SPI_BACKUP_BASE) == 0) {
+            LED_GREEN;
+            jump_to_loader();
+        }
+        DelayMs(50);
     }
 
     /* 3) UART XMODEM 兜底 */
@@ -515,10 +527,12 @@ int main(void)
         LED_BLUE;
         jump_app(APP1_ADDRESS);
     }
+#if APP_DUAL_SLOT
     if (app_image_valid(APP2_ADDRESS)) {
         LED_BLUE;
         jump_app(APP2_ADDRESS);
     }
+#endif
 
     /* 5) 无 loader 也无 APP：循环等待 XMODEM 恢复 */
     printf("[boot] 无可用 loader/APP，进入恢复模式（XMODEM）\n");

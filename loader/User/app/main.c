@@ -1,6 +1,7 @@
 #include "stm32f4xx.h"
 #include <string.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "bsp_debug_usart.h"
@@ -29,23 +30,9 @@ extern uint32_t dwCurrentAppAddr;
 /* USER CODE BEGIN PFP */
 
 
-/* F407 内部flash（ROM）布局如下:
- * +—————————————+——————————+——————————+————————+
- * |             |          |          |        |
- * |  bootloader | APP1     |   APP2   | unused |
- * +—————————————+——————————+——————————+————————+
- * +---32KB------+- 352KB  -+ 384KB--- + 
- * +----------384K----------+ 
- * +        sector 0~7      +         sector11 的127K
- * 内部flash除去bootloader(32KB) 和预留区域1kb(sector_11)，
- * 可供双固件使用的大小为991KB，
- * 每个固件允许使用的最大大小990/2 ==》495KB
- * 当前F407项目的APP大小约为273KB，可以支持双固件
- * 
- * 为了实现APP升级(不是在bootloader下的升级)
- * 需要设计固件切换机制，当设备运行APP1时，需要擦写APP2区域、
- * 这是因为程序运行在APP1时不能擦写当前APP所在的区域，程序是运行在ROM上的
- * 因此可以设计在预留1个flag，
+/* 内部 Flash：扇区 0 是 boot（16KB），扇区 1 是直烧标记，
+ * APP1 扇区 2–6（352KB），APP2 扇区 7–11（640KB）。loader 两份都在 SPI。
+ * 运行中的 APP 不能擦自己所在的扇区，所以升级只写另一槽。
  */
 
 typedef enum { FAILED = 0, PASSED = !FAILED} TestStatus;
@@ -73,8 +60,7 @@ typedef enum{
 STORAGE_PART_INFO_T spi_flash_table[] = {
     [PART_LOADER]   = { "loader",    0x000000,  64 * 1024,            PART_CRCCHECK_EN},
     [PART_LOADER_BK]= { "loader_bk", 0x010000,  64 * 1024,            PART_CRCCHECK_EN},
-    [PART_APP1]   = { "app1",       0x020000,  512 * 1024,       PART_CRCCHECK_EN},
-    [PART_APP2]   = { "app2",       0x0a0000,  512 * 1024,       PART_CRCCHECK_EN},
+    [PART_APP]    = { "app",        0x020000,  1024 * 1024,      PART_CRCCHECK_EN},
     [PART_OTA]    = { "ota_info",   0x120000,  64 * 1024,        PART_CRCCHECK_EN},
     [PART_LOG]    = { "log",        0x130000,  256 * 1024},
     [PART_MEDIA]  = { "media",      0x170000,  0xB90000},
@@ -99,9 +85,13 @@ STORAGE_CTRL_T g_stSpiFlashPart;
 #if 1
 /* 0x08000000~0x08060000 部分预留给bootloader 和固件1 */
 STORAGE_PART_INFO_T internal_flash_table[] = {
-    [PART_FW1] =  { "FW1",      0x08008000,  256 * 1024 }, // 固件1
-    [PART_FW2] =  { "FW2",      0x08060000,  256 * 1024 }, // 固件2
-    [PART_RES] =  { "ota_info", 0x080A0000,  128 * 1024 }  // 预留
+    [PART_FW1] =  { "FW1",      APP1_FLASH_BASE,  APP1_FLASH_SIZE },
+#if APP_DUAL_SLOT
+    [PART_FW2] =  { "FW2",      APP2_FLASH_BASE,  APP2_FLASH_SIZE },
+#else
+    [PART_FW2] =  { "FW2",      APP2_FLASH_BASE,  0 },
+#endif
+    [PART_RES] =  { "ota_info", PART_RES_BASE,    PART_RES_SIZE }
 };
 
 STORAGE_HW_OPS_T internal_flash_ops = {
@@ -617,16 +607,25 @@ static int fw_upgrade_from(STORAGE_CTRL_PTR pInfoStorage, uint8_t byInfoPart, ui
     BOOTL_PRINT(BOOT_INFO"stOtaFlag.crc32: 0x%08lx \n", (unsigned long)stOtaFlag.crc32);
     BOOTL_PRINT(BOOT_INFO"stOtaFlag.magic: 0x%08lx \n", (unsigned long)stOtaFlag.magic);
 
-    /* 严格条件：magic + pending + 合法长度（拒绝 Flash 擦除后的 0xFF） */
-    if (!(stOtaFlag.magic == OTA_FLAG_MAGIC &&
-          stOtaFlag.upgrade_flag == OTA_FLAG_UPGRADE_PENDING &&
-          stOtaFlag.len > 0u && stOtaFlag.len <= APP_FLASH_SIZE))
+    /* 严格条件：magic + pending + 合法长度（拒绝 Flash 擦除后的 0xFF）。
+     * 长度按即将写入的那一槽算。当前在 APP1 时，下一份进较长的 APP2。 */
+    {
+        uint32_t slot_max = APP1_FLASH_SIZE;
+#if APP_DUAL_SLOT
+        if (stOtaFlag.active_app == 0U) {
+            slot_max = APP2_FLASH_SIZE;
+        }
+#endif
+        if (!(stOtaFlag.magic == OTA_FLAG_MAGIC &&
+              stOtaFlag.upgrade_flag == OTA_FLAG_UPGRADE_PENDING &&
+              stOtaFlag.len > 0u && stOtaFlag.len <= slot_max))
     {
         BOOTL_PRINT(BOOT_INFO"no pending OTA (magic=0x%08lx flag=%lu len=%lu)\n",
                     (unsigned long)stOtaFlag.magic,
                     (unsigned long)stOtaFlag.upgrade_flag,
                     (unsigned long)stOtaFlag.len);
         return 0;
+    }
     }
 
     LED_YELLOW;
@@ -698,11 +697,13 @@ static int fw_upgrade_from(STORAGE_CTRL_PTR pInfoStorage, uint8_t byInfoPart, ui
                     (unsigned long)dwFwCrc32,
                     (unsigned)app_image_valid(APP1_ADDRESS));
         LED_RED;
-        /* 不清除 SPI OTA：下次复位继续搬运。若 APP2 可用则暂跳 APP2 */
+        /* 不清除 SPI OTA：下次复位继续搬运。双槽时若 APP2 可用则暂跳 APP2 */
+#if APP_DUAL_SLOT
         if (app_image_valid(APP2_ADDRESS)) {
             *pCurrentAppAddr = APP2_ADDRESS;
             BOOTL_PRINT(BOOT_WARN"temp boot APP2 until OTA retry succeeds\n");
         }
+#endif
         free(pbyFwFile);
         return 0;
     }
@@ -735,7 +736,9 @@ static int fw_upgrade_from(STORAGE_CTRL_PTR pInfoStorage, uint8_t byInfoPart, ui
                         (unsigned)(nxt + 1U), (unsigned long)dst_addr,
                         (unsigned)(cur + 1U));
 
-            /* 目标槽已是同一镜像（上次已搬完但标志没清干净，或 pyocd 刚烧了同一份）→ 不再擦写 */
+            /* 目标槽已是同一镜像（上次已搬完但标志没清干净，或 pyocd 刚烧了同一份）→ 不再擦写。
+             * 先清缓冲区：读失败时函数不改 buf，否则留下的仍是 SPI 升级包，校验会假匹配。 */
+            memset(pbyFwFile, 0, stOtaFlag.len);
             INTERNAL_FLASH_READ(dst_part, 0, pbyFwFile, stOtaFlag.len);
             dest_crc = crc32_checksum(pbyFwFile, stOtaFlag.len);
             if (dest_crc == stOtaFlag.crc32 && app_image_valid(dst_addr)) {
@@ -842,9 +845,15 @@ static void loader_report_reset_reason(void)
     RCC->CSR |= RCC_CSR_RMVF;
 }
 
+/* loader 的 printf 缓冲放内部 SRAM：本板 PSRAM 数据通路异常，
+ * newlib 默认 malloc(PSRAM) 做 stdout 缓冲会让日志变花。 */
+static char s_stdout_buf[512];
+
 int main() 
 {
     uint8_t boot_count = 5;
+
+    setvbuf(stdout, s_stdout_buf, _IOLBF, sizeof(s_stdout_buf));
     uint8_t ch = 0;
 
     /* SystemInit 默认把 VTOR 指向 0x08000000；SRAM 变体(link_ram.ld)需指回 RAM 里的向量表，

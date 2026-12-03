@@ -2,7 +2,7 @@
  * lv_conf.h — LVGL 9.6 在 F407 + 480x800 并口屏上的最小配置
  *
  * 通过 -DLV_CONF_INCLUDE_SIMPLE + -I demos/lcd/include 引入。
- * 只打开界面实际用到的模块，把 Flash 控制在 256KB 的 APP 槽里。
+ * 只打开界面实际用到的模块，把 Flash 压到 250KB 左右（APP1 槽 352KB）。
  * 内存不放在 LVGL 静态数组里，而是交给 lv_port_mem.c 走 PSRAM 堆。
  */
 #ifndef LV_CONF_H

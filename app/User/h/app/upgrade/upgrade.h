@@ -105,7 +105,7 @@ struct upg_header_ldr {
 
 #define APP1_ADDRESS APP1_FLASH_BASE
 #define APP2_ADDRESS APP2_FLASH_BASE
-#define APP_FLASH_SIZE       (256u * 1024u)
+/* APP_FLASH_SIZE 来自 flash_map.h，随 menuconfig 的双槽/单槽变化 */
 
 /*--------------------------WEB--------------------------*/
 #define MAX_FILES 16
@@ -158,12 +158,11 @@ void setWebUpgrade(uint8_t byStatus);
 void PrintProgressBar(uint32_t size, uint32_t total_size);
 int upgrade_write_fw(uint8 *fw, uint32 len);
 int upgrade_write_fw_v2(uint8 *fw, uint32 len);
-/** 固件已在 SPI PART_APP1 时，只写 OTA 标志（流式升级收尾用） */
+/** 固件已在 SPI PART_APP 时，只写 OTA 标志（流式升级收尾用） */
 int upgrade_commit_ota_flag(uint32 len, uint32 crc32);
 uint8_t ota_get_active_slot(void);
 
-/* loader OTA：把 [loader_header_t][loader.bin] blob 直接写入 SPI PART_LOADER 主区
- * + 内部 Flash 备份（不再走 PART_LOADER_BK staging）。 */
+/* loader OTA：先写 SPI PART_LOADER_BK，再写 PART_LOADER。 */
 int upgrade_write_loader(const uint8_t *blob, uint32_t len);
 
 /* OTA 前腾堆：挂起后台任务、关闭其它 HTTP 连接 */

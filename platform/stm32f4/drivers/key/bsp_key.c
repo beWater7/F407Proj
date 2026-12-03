@@ -2,28 +2,28 @@
 
 
 /**
-  * @brief  ÅäÖÃÇ¶Ì×ÏòÁ¿ÖĞ¶Ï¿ØÖÆÆ÷NVIC
-  * @param  ÎŞ
-  * @retval ÎŞ
+  * @brief  é…ç½®åµŒå¥—å‘é‡ä¸­æ–­æ§åˆ¶å™¨NVIC
+  * @param  æ— 
+  * @retval æ— 
   */
 static void NVIC_Configuration(void)
 {
   NVIC_InitTypeDef NVIC_InitStructure;
   
-  /* ÅäÖÃNVICÎªÓÅÏÈ¼¶×é1 */
+  /* é…ç½®NVICä¸ºä¼˜å…ˆçº§ç»„1 */
   NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1);
   
-  /* ÅäÖÃÖĞ¶ÏÔ´£º°´¼ü1 */
+  /* é…ç½®ä¸­æ–­æºï¼šæŒ‰é”®1 */
   NVIC_InitStructure.NVIC_IRQChannel = KEY1_INT_EXTI_IRQ;
-  /* ÅäÖÃÇÀÕ¼ÓÅÏÈ¼¶£º1 */
+  /* é…ç½®æŠ¢å ä¼˜å…ˆçº§ï¼š1 */
   NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
-  /* ÅäÖÃ×ÓÓÅÏÈ¼¶£º1 */
+  /* é…ç½®å­ä¼˜å…ˆçº§ï¼š1 */
   NVIC_InitStructure.NVIC_IRQChannelSubPriority = 1;
-  /* Ê¹ÄÜÖĞ¶ÏÍ¨µÀ */
+  /* ä½¿èƒ½ä¸­æ–­é€šé“ */
   NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
   NVIC_Init(&NVIC_InitStructure);
   
-  /* ÅäÖÃÖĞ¶ÏÔ´£º°´¼ü2£¬ÆäËûÊ¹ÓÃÉÏÃæÏà¹ØÅäÖÃ */  
+  /* é…ç½®ä¸­æ–­æºï¼šæŒ‰é”®2ï¼Œå…¶ä»–ä½¿ç”¨ä¸Šé¢ç›¸å…³é…ç½® */  
   NVIC_InitStructure.NVIC_IRQChannel = KEY2_INT_EXTI_IRQ;
   NVIC_Init(&NVIC_InitStructure);
 }
@@ -35,115 +35,109 @@ void EXTI_Key_Config(void)
 		GPIO_InitTypeDef GPIO_InitStructure; 
 	  EXTI_InitTypeDef EXTI_InitStructure;
 	
-     /* µÚÒ»²½ ³õÊ¼»¯ĞèÒªÁ¬½Óµ½EXTIÊäÈëÏßµÄGPIO */
+     /* ç¬¬ä¸€æ­¥ åˆå§‹åŒ–éœ€è¦è¿æ¥åˆ°EXTIè¾“å…¥çº¿çš„GPIO */
 	   
 	
-	   /*¿ªÆô°´¼üGPIO¿ÚµÄÊ±ÖÓ PA0 ºÍ PC13 */
+	   /*å¼€å¯æŒ‰é”®GPIOå£çš„æ—¶é’Ÿ PA0 å’Œ PC13 */
 	   RCC_AHB1PeriphClockCmd(KEY1_INT_GPIO_CLK|KEY2_INT_GPIO_CLK ,ENABLE);
 	   
 	
-	   /* Ñ¡Ôñ°´¼ü1µÄÒı½Å */ 
+	   /* é€‰æ‹©æŒ‰é”®1çš„å¼•è„š */ 
   GPIO_InitStructure.GPIO_Pin = KEY1_INT_GPIO_PIN;
-  /* ÉèÖÃÒı½ÅÎªÊäÈëÄ£Ê½ */ 
+  /* è®¾ç½®å¼•è„šä¸ºè¾“å…¥æ¨¡å¼ */ 
   GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN;	    		
-  /* ÉèÖÃÒı½Å²»ÉÏÀ­Ò²²»ÏÂÀ­ */
+  /* è®¾ç½®å¼•è„šä¸ä¸Šæ‹‰ä¹Ÿä¸ä¸‹æ‹‰ */
   GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_NOPULL;
-  /* Ê¹ÓÃÉÏÃæµÄ½á¹¹Ìå³õÊ¼»¯°´¼ü */
+  /* ä½¿ç”¨ä¸Šé¢çš„ç»“æ„ä½“åˆå§‹åŒ–æŒ‰é”® */
   GPIO_Init(KEY1_INT_GPIO_PORT, &GPIO_InitStructure); 
 	
-	/* Ñ¡Ôñ°´¼ü2µÄÒı½Å */ 
+	/* é€‰æ‹©æŒ‰é”®2çš„å¼•è„š */ 
   GPIO_InitStructure.GPIO_Pin = KEY2_INT_GPIO_PIN;  
-  /* ÆäËûÅäÖÃÓëÉÏÃæÏàÍ¬ */
+  /* å…¶ä»–é…ç½®ä¸ä¸Šé¢ç›¸åŒ */
   GPIO_Init(KEY2_INT_GPIO_PORT, &GPIO_InitStructure);      
 	
  
-  /* µÚ¶ş²½ ³õÊ¼»¯EXTI */
+  /* ç¬¬äºŒæ­¥ åˆå§‹åŒ–EXTI */
 	
-	/* Ê¹ÄÜ SYSCFG Ê±ÖÓ £¬Ê¹ÓÃGPIOÍâ²¿ÖĞ¶ÏÊ±±ØĞëÊ¹ÄÜSYSCFGÊ±ÖÓ*/
+	/* ä½¿èƒ½ SYSCFG æ—¶é’Ÿ ï¼Œä½¿ç”¨GPIOå¤–éƒ¨ä¸­æ–­æ—¶å¿…é¡»ä½¿èƒ½SYSCFGæ—¶é’Ÿ*/
 	RCC_APB2PeriphClockCmd(RCC_APB2Periph_SYSCFG, ENABLE);
 	
-	/* Á¬½Ó EXTI ÖĞ¶ÏÔ´ µ½key1Òı½Å */
+	/* è¿æ¥ EXTI ä¸­æ–­æº åˆ°key1å¼•è„š */
   SYSCFG_EXTILineConfig(KEY1_INT_EXTI_PORTSOURCE,KEY1_INT_EXTI_PINSOURCE);
 	
-		/* Á¬½Ó EXTI ÖĞ¶ÏÔ´ µ½key2 Òı½Å */
+		/* è¿æ¥ EXTI ä¸­æ–­æº åˆ°key2 å¼•è„š */
   SYSCFG_EXTILineConfig(KEY2_INT_EXTI_PORTSOURCE,KEY2_INT_EXTI_PINSOURCE);
 	
 	
-	 /* Ñ¡Ôñ EXTI ÖĞ¶ÏÔ´ */
+	 /* é€‰æ‹© EXTI ä¸­æ–­æº */
   EXTI_InitStructure.EXTI_Line = KEY1_INT_EXTI_LINE;
-  /* ÖĞ¶ÏÄ£Ê½ */
+  /* ä¸­æ–­æ¨¡å¼ */
   EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
-  /* ÉÏÉıÑØ´¥·¢ */
+  /* ä¸Šå‡æ²¿è§¦å‘ */
   EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;  
-  /* Ê¹ÄÜÖĞ¶Ï/ÊÂ¼şÏß */
+  /* ä½¿èƒ½ä¸­æ–­/äº‹ä»¶çº¿ */
   EXTI_InitStructure.EXTI_LineCmd = ENABLE;
   EXTI_Init(&EXTI_InitStructure);
 	
 	
-	 /* Ñ¡Ôñ EXTI ÖĞ¶ÏÔ´ */
+	 /* é€‰æ‹© EXTI ä¸­æ–­æº */
   EXTI_InitStructure.EXTI_Line = KEY2_INT_EXTI_LINE;
   EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
-  /* ÏÂ½µÑØ´¥·¢ */
+  /* ä¸‹é™æ²¿è§¦å‘ */
   EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Falling;  
   EXTI_InitStructure.EXTI_LineCmd = ENABLE;
   EXTI_Init(&EXTI_InitStructure);
 	
 	
-	   /* µÚÈı²½ ÅäÖÃNVIC */
+	   /* ç¬¬ä¸‰æ­¥ é…ç½®NVIC */
 	 NVIC_Configuration();
 		 
 	 
-	   /* µÚËÄ²½ ±àĞ´ÖĞ¶Ï·şÎñº¯Êı */
+	   /* ç¬¬å››æ­¥ ç¼–å†™ä¸­æ–­æœåŠ¡å‡½æ•° */
 
 }
 /**
-  * @brief  ÅäÖÃ°´¼üÓÃµ½µÄI/O¿Ú
-  * @param  ÎŞ
-  * @retval ÎŞ
+  * @brief  é…ç½®æŒ‰é”®ç”¨åˆ°çš„I/Oå£
+  * @param  æ— 
+  * @retval æ— 
   */
 void Key_GPIO_Config(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
 
-    /*¿ªÆô°´¼üGPIO¿ÚµÄÊ±ÖÓ*/
-    RCC_AHB1PeriphClockCmd(KEY1_GPIO_CLK|KEY2_GPIO_CLK,ENABLE);
+    RCC_AHB1PeriphClockCmd(KEY1_GPIO_CLK | KEY2_GPIO_CLK, ENABLE);
 
-    /*Ñ¡Ôñ°´¼üµÄÒı½Å*/
-    GPIO_InitStructure.GPIO_Pin = KEY1_GPIO_PIN; 
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_2MHz;
+    GPIO_InitStructure.GPIO_OType = GPIO_OType_PP;
 
-    /*ÉèÖÃÒı½ÅÎªÊäÈëÄ£Ê½*/
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN; 
+    /* PA0ï¼šæ¾å¼€ä¸ºä½ï¼ŒæŒ‰ä¸‹æ¥åˆ°é«˜ã€‚å†…éƒ¨ä¸‹æ‹‰è®©æ¾å¼€æ—¶è¯»æ•°ç¨³å®šã€‚ */
+    GPIO_InitStructure.GPIO_Pin = KEY1_GPIO_PIN;
+    GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_DOWN;
+    GPIO_Init(KEY1_GPIO_PORT, &GPIO_InitStructure);
 
-    /*ÉèÖÃÒı½Å²»ÉÏÀ­Ò²²»ÏÂÀ­*/
-    GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_NOPULL;
-
-    /*Ê¹ÓÃÉÏÃæµÄ½á¹¹Ìå³õÊ¼»¯°´¼ü*/
-    GPIO_Init(KEY1_GPIO_PORT, &GPIO_InitStructure);  
-
-
-    /*Ñ¡Ôñ°´¼üµÄÒı½Å*/
-    GPIO_InitStructure.GPIO_Pin = KEY2_GPIO_PIN; 
-
-    /*Ê¹ÓÃÉÏÃæµÄ½á¹¹Ìå³õÊ¼»¯°´¼ü*/
+    /* PC13ï¼šæ¾å¼€ä¸ºé«˜ï¼ŒæŒ‰ä¸‹æ¥åˆ°ä½ã€‚å†…éƒ¨ä¸Šæ‹‰è®©æ¾å¼€æ—¶è¯»æ•°ç¨³å®šã€‚ */
+    GPIO_InitStructure.GPIO_Pin = KEY2_GPIO_PIN;
+    GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_UP;
     GPIO_Init(KEY2_GPIO_PORT, &GPIO_InitStructure);
 
 }
 
 /**
-  * @brief   ¼ì²âÊÇ·ñÓĞ°´¼ü°´ÏÂ
-  * @param   ¾ßÌåµÄ¶Ë¿ÚºÍ¶Ë¿ÚÎ»
-  *		@arg GPIOx: x¿ÉÒÔÊÇ£¨A...G£© 
-  *		@arg GPIO_PIN ¿ÉÒÔÊÇGPIO_PIN_x£¨x¿ÉÒÔÊÇ1...16£©
-  * @retval  °´¼üµÄ×´Ì¬
-  *		@arg KEY_ON:°´¼ü°´ÏÂ
-  *		@arg KEY_OFF:°´¼üÃ»°´ÏÂ
+  * @brief   æ£€æµ‹æ˜¯å¦æœ‰æŒ‰é”®æŒ‰ä¸‹
+  * @param   å…·ä½“çš„ç«¯å£å’Œç«¯å£ä½
+  *		@arg GPIOx: xå¯ä»¥æ˜¯ï¼ˆA...Gï¼‰ 
+  *		@arg GPIO_PIN å¯ä»¥æ˜¯GPIO_PIN_xï¼ˆxå¯ä»¥æ˜¯1...16ï¼‰
+  * @retval  æŒ‰é”®çš„çŠ¶æ€
+  *		@arg KEY_ON:æŒ‰é”®æŒ‰ä¸‹
+  *		@arg KEY_OFF:æŒ‰é”®æ²¡æŒ‰ä¸‹
   */
 uint8_t Key_Scan(GPIO_TypeDef* GPIOx,uint16_t GPIO_Pin)
 {			
-	/*¼ì²âÊÇ·ñÓĞ°´¼ü°´ÏÂ */
+	/*æ£€æµ‹æ˜¯å¦æœ‰æŒ‰é”®æŒ‰ä¸‹ */
 	if(GPIO_ReadInputDataBit(GPIOx,GPIO_Pin) == KEY_ON )  
 	{	 
-		/*µÈ´ı°´¼üÊÍ·Å */
+		/*ç­‰å¾…æŒ‰é”®é‡Šæ”¾ */
 		while(GPIO_ReadInputDataBit(GPIOx,GPIO_Pin) == KEY_ON);   
 		return 	KEY_ON;	 
 	}

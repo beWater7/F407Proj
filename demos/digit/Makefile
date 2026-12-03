@@ -3,7 +3,7 @@
 #   make -C demos/digit       -> build/digit_demo.bin
 #   顶层: make demo-digit     -> dist/digit_demo.bin
 #
-# 独立固件，烧到内部 Flash APP1（0x08008000, 256KB），会顶替产品固件。
+# 独立固件，烧到内部 Flash APP1（0x08008000, 352KB），会顶替产品固件。
 # 不编 LVGL、网络、相册。权重在 src/nn_weights.c，由 tools/digit/train_digit.py 生成。
 
 PROJECT     := digit_demo
@@ -36,7 +36,8 @@ CFLAGS = -Wall -Os -ffunction-sections -fdata-sections \
          -Wno-incompatible-pointer-types -Wno-int-conversion
 
 LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/link_app1.ld \
-          -Wl,--gc-sections -Wl,-Map=$(BUILD_DIR)/$(PROJECT).map \
+          -Wl,--gc-sections -Wl,-L,$(PLATFORM)/boards/$(BOARD) \
+          -Wl,-Map=$(BUILD_DIR)/$(PROJECT).map \
           -Wl,--print-memory-usage --specs=nano.specs -lm
 
 ifeq ($(V),1)

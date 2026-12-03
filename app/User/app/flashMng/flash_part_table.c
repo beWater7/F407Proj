@@ -11,6 +11,7 @@
  */
 
 #include "flash_manage.h"
+#include "flash_map.h"
 #include "dev_manage.h"
 #include "hal_flash.h"
 #include "dts.h"
@@ -22,8 +23,7 @@
 STORAGE_PART_INFO_T spi_flash_table[] = {
     [PART_LOADER]   = { "loader",    0x000000,  64 * 1024,  PART_CRCCHECK_EN},
     [PART_LOADER_BK]= { "loader_bk", 0x010000,  64 * 1024,  PART_CRCCHECK_EN},
-    [PART_APP1]     = { "app1",      0x020000,  512 * 1024, PART_CRCCHECK_EN},
-    [PART_APP2]     = { "app2",      0x0a0000,  512 * 1024, PART_CRCCHECK_EN},
+    [PART_APP]      = { "app",       0x020000,  1024 * 1024, PART_CRCCHECK_EN},
     [PART_OTA]      = { "ota_info",  0x120000,  64 * 1024,  PART_CRCCHECK_EN},
     [PART_LOG]      = { "log",       0x130000,  256 * 1024},
     [PART_MEDIA]    = { "media",     0x170000,  0xB90000,   0},
@@ -44,11 +44,15 @@ STORAGE_HW_OPS_T spi_flash_ops = {
 
 STORAGE_CTRL_T g_stSpiFlashPart;
 
-/* 内部 Flash：boot 占 0x08000000~0x08008000，两个 APP 槽各 256K */
+/* 内部 Flash：boot 占扇区 0。直烧标记在扇区 1。槽长由 menuconfig 决定。 */
 STORAGE_PART_INFO_T internal_flash_table[] = {
-    [PART_FW1] = { "FW1",      0x08008000,  256 * 1024 },
-    [PART_FW2] = { "FW2",      0x08060000,  256 * 1024 },
-    [PART_RES] = { "ota_info", 0x080A0000,  128 * 1024 }
+    [PART_FW1] = { "FW1",      APP1_FLASH_BASE,  APP1_FLASH_SIZE },
+#if APP_DUAL_SLOT
+    [PART_FW2] = { "FW2",      APP2_FLASH_BASE,  APP2_FLASH_SIZE },
+#else
+    [PART_FW2] = { "FW2",      APP2_FLASH_BASE,  0 },
+#endif
+    [PART_RES] = { "ota_info", PART_RES_BASE,    PART_RES_SIZE }
 };
 
 STORAGE_HW_OPS_T internal_flash_ops = {

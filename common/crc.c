@@ -10,6 +10,9 @@
 #include <string.h>
 #include <stdbool.h>
 #include "crc.h"
+#ifdef STM32F40_41xxx
+#include "stm32f4xx.h"
+#endif
 
 const unsigned int CRC32_TABLE[] = {
 0x00000000,0x77073096,0xEE0E612C,0x990951BA,0x076DC419,0x706AF48F,0xE963A535,0x9E6495A3,0x0EDB8832,0x79DCB8A4,0xE0D5E91E,0x97D2D988,0x09B64C2B,0x7EB17CBD,0xE7B82D07,0x90BF1D91,
@@ -40,10 +43,18 @@ const unsigned int CRC32_TABLE[] = {
 unsigned int crc32_checksum(const unsigned char *ptr, unsigned int len)
 {
     unsigned int crc32 = 0xFFFFFFFF;
+    unsigned int n = 0;
 
     while (len--)
     {
         crc32 = CRC32_TABLE[(crc32 ^ *ptr++) & 0xFF] ^ (crc32 >> 8);
+#ifdef STM32F40_41xxx
+        /* 升级包有三百多 KB，算完之前 tcpip 线程不回到空闲任务。
+         * 空闲任务才是平时喂狗的地方，这里隔一段自己喂一次。 */
+        if ((++n & 0xFFFu) == 0u) {
+            IWDG->KR = 0xAAAAU;
+        }
+#endif
     }
 
     return crc32 ^ 0xFFFFFFFF;

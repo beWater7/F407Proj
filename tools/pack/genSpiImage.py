@@ -6,8 +6,7 @@ genSpiImage.py — 生成 W25Q128 全量 SPI NOR 镜像（离线烧录器直烧�
 
     0x000000  PART_LOADER    64K  [PartitionHeader][loader_header_t][loader.bin]
     0x010000  PART_LOADER_BK 64K  [PartitionHeader][loader_header_t][loader.bin]
-    0x020000  PART_APP1     512K  [PartitionHeader][app1.bin]
-    0x0A0000  PART_APP2     512K  [PartitionHeader][app2.bin]
+    0x020000  PART_APP        1M  [PartitionHeader]  网页升级暂存，出厂镜像留空
     0x120000  PART_OTA       64K  [PartitionHeader][ota_flag_t(默认 active=APP1)]
     0x130000  PART_LOG      256K  [PartitionHeader](空)
     0x170000  PART_MEDIA   11.5M  [PartitionHeader](空，相册/视频)
@@ -19,8 +18,7 @@ genSpiImage.py — 生成 W25Q128 全量 SPI NOR 镜像（离线烧录器直烧�
 PartitionHeader {magic=0x55AA55AA, used_size, crc32(前8字节)}，其余填充 0xFF。
 loader blob 头 loader_header_t {magic=0x52444C32, version, size, crc32(loader.bin)}。
 
-stage0 启动流程只依赖本镜像：loader + app1/app2 一次烧进 SPI，
-内部 Flash 只烧一次 boot.bin。loader 升级由 APP OTA / 串口直接覆盖 PART_LOADER 主区。
+stage0 从本镜像读 loader。APP 在内部 Flash 里执行，不从这里取指。
 """
 
 from __future__ import annotations
@@ -60,8 +58,7 @@ PARTS = {
     # name: (base, size)
     "loader":     (0x000000, 64 * 1024),
     "loader_bk":  (0x010000, 64 * 1024),
-    "app1":       (0x020000, 512 * 1024),
-    "app2":       (0x0A0000, 512 * 1024),
+    "app":        (0x020000, 1024 * 1024),
     "ota":        (0x120000, 64 * 1024),
     "log":        (0x130000, 256 * 1024),
     "media":      (0x170000, 0xB90000),
@@ -150,12 +147,8 @@ def parse_args() -> argparse.Namespace:
                    help="loader SRAM 变体 bin（默认 loader/build/loader.bin）")
     p.add_argument("--loader-version", type=lambda s: int(s, 0),
                    default=LOADER_VERSION, help="loader_header_t.version")
-    p.add_argument("--app1", type=Path,
-                   default=root / "app" / "build" / "app1.bin",
-                   help="APP1 镜像（默认 app/build/app1.bin）")
-    p.add_argument("--app2", type=Path,
-                   default=root / "app" / "build" / "app2.bin",
-                   help="APP2 镜像（默认 app/build/app2.bin）")
+    p.add_argument("--app", type=Path, default=None,
+                   help="可选：放进 PART_APP 暂存区的一份固件。出厂镜像默认留空")
     p.add_argument("--web-bin", type=Path, default=None,
                    help="web.bin（可选，写入 PART_WEB）")
     p.add_argument("--out", type=Path,
@@ -171,16 +164,12 @@ def main() -> int:
     root = args.out.parent
 
     loader_bin = args.loader
-    app1 = args.app1
-    app2 = args.app2
-    missing = [p for p in (loader_bin, app1, app2) if not p.is_file()]
+    missing = [p for p in (loader_bin,) if not p.is_file()]
     if missing:
         print("错误：找不到以下产物，请先 make：", file=sys.stderr)
         for p in missing:
             print(f"  {p}", file=sys.stderr)
-        print("  boot:   cd boot && make", file=sys.stderr)
         print("  loader: cd loader && make", file=sys.stderr)
-        print("  app:    cd app && make", file=sys.stderr)
         return 1
 
     img = bytearray(b"\xff" * args.size)
@@ -190,12 +179,14 @@ def main() -> int:
     write_partition(img, *PARTS["loader"], "loader", blob)
     write_partition(img, *PARTS["loader_bk"], "loader_bk", blob)
 
-    app1_data = app1.read_bytes()
-    app2_data = app2.read_bytes()
-    print(f"[+] app1: {app1} ({len(app1_data)}B)")
-    print(f"[+] app2: {app2} ({len(app2_data)}B)")
-    write_partition(img, *PARTS["app1"], "app1", app1_data)
-    write_partition(img, *PARTS["app2"], "app2", app2_data)
+    app_data = None
+    if args.app is not None:
+        if not args.app.is_file():
+            print(f"错误：找不到 {args.app}", file=sys.stderr)
+            return 1
+        app_data = args.app.read_bytes()
+        print(f"[+] app staging: {args.app} ({len(app_data)}B)")
+    write_partition(img, *PARTS["app"], "app", app_data)
 
     write_partition(img, *PARTS["ota"], "ota", build_ota_flag())
     write_partition(img, *PARTS["log"], "log", None)

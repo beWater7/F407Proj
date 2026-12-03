@@ -87,9 +87,15 @@ uint8_t app_image_valid(uint32_t app_addr)
     uint32_t msp;
     uint32_t reset;
 
+#if APP_DUAL_SLOT
     if ((app_addr != APP1_ADDRESS) && (app_addr != APP2_ADDRESS)) {
         return 0;
     }
+#else
+    if (app_addr != APP1_ADDRESS) {
+        return 0;
+    }
+#endif
 
     msp = *(volatile uint32_t *)app_addr;
     reset = *(volatile uint32_t *)(app_addr + 4U);
@@ -102,7 +108,7 @@ uint8_t app_image_valid(uint32_t app_addr)
         return 0;
     }
     reset &= ~1U;
-    if (reset < app_addr || reset >= (app_addr + APP_FLASH_SIZE)) {
+    if (reset < app_addr || reset >= (app_addr + APP_SLOT_SIZE(app_addr))) {
         return 0;
     }
     return 1;
@@ -123,7 +129,8 @@ uint32_t boot_resolve_app_addr(void)
     INTERNAL_FLASH_READ(PART_RES, 0, (uint8_t *)&stOtaFlag, sizeof(stOtaFlag));
 #endif
 
-    /* active_app: 0=APP1, 1=APP2；无有效 magic 时默认 APP1 */
+    /* active_app: 0=APP1, 1=APP2；无有效 magic 时默认 APP1。单槽只有 APP1。 */
+#if APP_DUAL_SLOT
     if (stOtaFlag.magic == OTA_FLAG_MAGIC && stOtaFlag.active_app == 1U) {
         preferred = APP2_ADDRESS;
         other = APP1_ADDRESS;
@@ -131,6 +138,10 @@ uint32_t boot_resolve_app_addr(void)
         preferred = APP1_ADDRESS;
         other = APP2_ADDRESS;
     }
+#else
+    preferred = APP1_ADDRESS;
+    other = 0;
+#endif
 
     BOOTL_PRINT(BOOT_INFO"boot select: active_app=%lu prefer=0x%08lx\n",
                 (unsigned long)stOtaFlag.active_app,

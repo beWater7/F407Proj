@@ -144,7 +144,7 @@ void RTC_Set_From_Uptime(char *uptime)
     r.day    = t.tm_mday;
     r.wday   = t.tm_wday;
     r.hour   = t.tm_hour;
-    r.minute = t.tm_min + 9; // baidu min + 9m
+    r.minute = t.tm_min;   /* Open-Meteo/NTP 都是正确分钟，不再 +9 */
     r.second = t.tm_sec;
     hal_rtc_set_time(&r);
 

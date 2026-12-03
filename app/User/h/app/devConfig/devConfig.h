@@ -85,6 +85,9 @@ typedef struct {
     uint8_t byRes[3];
     char wifiSsid[WIFI_SSID_MAX + 1];
     char wifiPsk[WIFI_PSK_MAX + 1];
+    char weatherCity[16];
+    char weatherLat[12];
+    char weatherLon[12];
 }DEVINFO_PARAM_T, *DEVINFO_PARAM_PTR;
 
 
@@ -119,6 +122,10 @@ int getDevInfoParam(DEVINFO_PARAM_PTR pStDevParam);
 int setDevInfoParam(DEVINFO_PARAM_PTR pStDevParam);
 int getWifiStaParam(char *ssid, uint32_t ssid_len, char *psk, uint32_t psk_len);
 int setWifiStaParam(const char *ssid, const char *psk);
+int getWeatherLocation(char *city, uint32_t city_len,
+                       char *lat, uint32_t lat_len,
+                       char *lon, uint32_t lon_len);
+int setWeatherLocation(const char *city, const char *lat, const char *lon);
 
 
 #endif /* __DEV_CONFIG_H__ */

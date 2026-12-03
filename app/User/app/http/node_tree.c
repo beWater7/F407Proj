@@ -14,12 +14,17 @@
 #include "upgrade.h"
 #include "node_tree.h"
 #include "log.h"
+#include "os_log.h"
 #include "devConfig.h"
 #if defined(CONFIG_APP_ESP8266)
 #include "drv_esp8266.h"
 #endif
 #include "sntp_api.h"
 #include "log.h"
+#include "web_term.h"
+#include "net_api.h"
+#include "weather.h"
+#include "hal_uart.h"
 
 const char *http_header_strings[] = {
     [HTTP_OK] = "HTTP/1.1 200 OK\r\n",
@@ -59,6 +64,7 @@ static node_t systems[];
 static node_t log[];
 static node_t logConfig[];
 static node_t wifi[];
+static node_t telnet_nodes[];
 
 void sendCallback(void *conn, char *resp, HTTP_CODE code)
 {
@@ -208,9 +214,93 @@ int systemConfig(void *conn, void *args)
     return HTTP_OK;
 }
 
+/* GET/POST /protocol/system/weather — 天气地区选择 */
+int systemWeather(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    weather_loc_t loc;
+    cJSON *data = NULL;
+
+    (void)args;
+    CUSTOM_ASSERT(NULL == hs, return HTTP_BAD_REQUEST);
+
+    if (hs->http_method != METHOD_POST &&
+        !(hs->pkt && hs->pkt[0] && (hs->pkt[0] == '{' || hs->pkt[0] == '['))) {
+        memset(&loc, 0, sizeof(loc));
+        if (getWeatherLocation(loc.city, sizeof(loc.city),
+                               loc.lat, sizeof(loc.lat),
+                               loc.lon, sizeof(loc.lon)) != RET_OK ||
+            loc.city[0] == '\0') {
+            snprintf(loc.city, sizeof(loc.city), "自动");
+        }
+        data = cJSON_CreateObject();
+        if (!data) {
+            return HTTP_BAD_REQUEST;
+        }
+        cJSON_AddStringToObject(data, "city", loc.city);
+        cJSON_AddStringToObject(data, "lat", loc.lat);
+        cJSON_AddStringToObject(data, "lon", loc.lon);
+        {
+            weather_loc_t al;
+            if (weather_get_auto_location(&al) == 0) {
+                cJSON_AddBoolToObject(data, "auto_resolved", 1);
+                cJSON_AddStringToObject(data, "resolved_city", al.city);
+                cJSON_AddStringToObject(data, "resolved_lat", al.lat);
+                cJSON_AddStringToObject(data, "resolved_lon", al.lon);
+            } else {
+                cJSON_AddBoolToObject(data, "auto_resolved", 0);
+            }
+        }
+        return protocol_send_json(hs, HTTP_OK, "ok", data);
+    }
+
+    {
+        cJSON *root = cJSON_Parse(hs->pkt);
+        cJSON *d;
+        cJSON *city;
+        cJSON *lat;
+        cJSON *lon;
+        if (!root) {
+            return protocol_send_json(hs, HTTP_BAD_REQUEST, "JSON parse error", NULL);
+        }
+        d = cJSON_GetObjectItem(root, "data");
+        if (!d) {
+            d = root;
+        }
+        city = cJSON_GetObjectItem(d, "city");
+        lat = cJSON_GetObjectItem(d, "lat");
+        lon = cJSON_GetObjectItem(d, "lon");
+        if (!city || !cJSON_IsString(city) || !city->valuestring) {
+            cJSON_Delete(root);
+            return protocol_send_json(hs, HTTP_BAD_REQUEST, "missing city", NULL);
+        }
+        if (strcmp(city->valuestring, "自动") != 0 &&
+            strcmp(city->valuestring, "auto") != 0 &&
+            (!lat || !cJSON_IsString(lat) || !lat->valuestring ||
+             !lon || !cJSON_IsString(lon) || !lon->valuestring)) {
+            cJSON_Delete(root);
+            return protocol_send_json(hs, HTTP_BAD_REQUEST, "missing lat/lon", NULL);
+        }
+        if (weather_set_location(city->valuestring,
+                                 (lat && cJSON_IsString(lat) && lat->valuestring) ? lat->valuestring : "",
+                                 (lon && cJSON_IsString(lon) && lon->valuestring) ? lon->valuestring : "") != RET_OK) {
+            cJSON_Delete(root);
+            return protocol_send_json(hs, HTTP_BAD_REQUEST, "bad weather location", NULL);
+        }
+        data = cJSON_CreateObject();
+        if (data) {
+            cJSON_AddStringToObject(data, "city", city->valuestring);
+            cJSON_AddStringToObject(data, "lat", (lat && cJSON_IsString(lat) && lat->valuestring) ? lat->valuestring : "");
+            cJSON_AddStringToObject(data, "lon", (lon && cJSON_IsString(lon) && lon->valuestring) ? lon->valuestring : "");
+        }
+        cJSON_Delete(root);
+        return protocol_send_json(hs, HTTP_OK, "accepted", data);
+    }
+}
+
 /* GET /protocol/system/ota  — 升级状态(裁包/差分的地基)
  * 返回当前运行槽 active、新固件应写入的目标槽 target、以及 staging
- * (上次 upgrade 写入 PART_APP1 的镜像)长度/CRC32。
+ * (上次 upgrade 写入 PART_APP 的镜像)长度/CRC32。
  * 用途: host 据此"只发对侧槽那份"(裁包), 差分时用对侧槽旧版做 base 校验。
  * 数据源: ota_flag_t(PART_OTA) + ota_get_active_slot()。
  */
@@ -218,7 +308,7 @@ static int read_slot_state(uint32_t *len_out, uint32_t *crc_out)
 {
     uint32_t crc = 0;
 
-    /* 分区表里 PART_APP1 即"staging 写入区"；镜像长度由 ota_flag.len 记录 */
+    /* 分区表里 PART_APP 即暂存区；镜像长度由 ota_flag.len 记录 */
     ota_flag_t flag;
     memset(&flag, 0, sizeof(flag));
     SPI_FLASH_READ(PART_OTA, 0, (uint8_t *)&flag, sizeof(flag));
@@ -263,10 +353,65 @@ int systemOtaStatus(void *conn, void *args)
 
     cJSON_AddNumberToObject(data, "active_app", active + 1);       /* 1 或 2 */
     cJSON_AddNumberToObject(data, "target_slot", target + 1);      /* 1 或 2 */
+#if APP_DUAL_SLOT
+    cJSON_AddNumberToObject(data, "dual", 1);
+#else
+    cJSON_AddNumberToObject(data, "dual", 0);
+#endif
     cJSON_AddNumberToObject(data, "staging_len", (double)slot_len);
     cJSON_AddNumberToObject(data, "staging_crc32", (double)slot_crc);
 
     return protocol_send_json(hs, HTTP_OK, "ok", data);
+}
+
+/* 模块状态：ETH link/计数、ESP8266 状态机、USART1 收发计数。
+ * 挂在 system/info 上，网页每 5 秒随 CPU/内存一起取，不新增请求。 */
+static void add_modules_json(cJSON *data)
+{
+    cJSON *modules;
+    cJSON *eth;
+    cJSON *wifi;
+    cJSON *uart;
+    uint32_t rx = 0;
+    uint32_t tx = 0;
+
+    if (data == NULL) {
+        return;
+    }
+    modules = cJSON_CreateObject();
+    if (modules == NULL) {
+        return;
+    }
+
+    eth = cJSON_CreateObject();
+    if (eth != NULL) {
+        net_get_stats(&rx, &tx);
+        cJSON_AddNumberToObject(eth, "link", net_is_link_up());
+        cJSON_AddNumberToObject(eth, "up", net_is_up());
+        cJSON_AddNumberToObject(eth, "rx", (double)rx);
+        cJSON_AddNumberToObject(eth, "tx", (double)tx);
+        cJSON_AddItemToObject(modules, "eth", eth);
+    }
+
+    wifi = cJSON_CreateObject();
+    if (wifi != NULL) {
+#if defined(CONFIG_APP_ESP8266)
+        cJSON_AddStringToObject(wifi, "state", ESP8266_WifiApplyStateStr());
+#else
+        cJSON_AddStringToObject(wifi, "state", "disabled");
+#endif
+        cJSON_AddItemToObject(modules, "wifi", wifi);
+    }
+
+    uart = cJSON_CreateObject();
+    if (uart != NULL) {
+        hal_uart_get_stats(&rx, &tx);
+        cJSON_AddNumberToObject(uart, "rx", (double)rx);
+        cJSON_AddNumberToObject(uart, "tx", (double)tx);
+        cJSON_AddItemToObject(modules, "uart", uart);
+    }
+
+    cJSON_AddItemToObject(data, "modules", modules);
 }
 
 int systemInfo(void *conn, void *args)
@@ -312,6 +457,76 @@ int systemInfo(void *conn, void *args)
     print_timestamp(time_str);
     cJSON_AddStringToObject(data, "systime", time_str);
 
+    {
+        net_ipv4_t ip;
+        net_ipv4_t mask;
+        net_ipv4_t gw;
+        char ipbuf[16] = "";
+        if (net_get_ip(&ip, &mask, &gw) == 0) {
+            net_ipv4_to_str(&ip, ipbuf, sizeof(ipbuf));
+        }
+        cJSON_AddStringToObject(data, "ip", ipbuf);
+    }
+
+    add_modules_json(data);
+    {
+        weather_src_t wsrc = WEATHER_SRC_NONE;
+        const char *src = "none";
+        weather_get(NULL, 0, NULL, &wsrc, NULL);
+        if (wsrc == WEATHER_SRC_ETH) {
+            src = "eth";
+        } else if (wsrc == WEATHER_SRC_WIFI) {
+            src = "wifi";
+        }
+        cJSON_AddStringToObject(data, "weather_src", src);
+        cJSON_AddStringToObject(data, "time_src", src);
+    }
+
+    return protocol_send_json(hs, HTTP_OK, "ok", data);
+}
+
+/* GET /protocol/system/tasks —— 每个任务的 CPU 占用与栈使用率 */
+#define SYSTEM_TASKS_MAX   24
+
+int systemTasks(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    cJSON *data = NULL;
+    cJSON *tasks = NULL;
+    static os_task_stat_t stats[SYSTEM_TASKS_MAX];
+    int n;
+    int i;
+
+    (void)args;
+    CUSTOM_ASSERT(NULL == hs, return HTTP_BAD_REQUEST);
+
+    data = cJSON_CreateObject();
+    if (!data) {
+        return HTTP_BAD_REQUEST;
+    }
+
+    tasks = cJSON_CreateArray();
+    if (!tasks) {
+        cJSON_Delete(data);
+        return HTTP_BAD_REQUEST;
+    }
+
+    n = os_task_stats(stats, SYSTEM_TASKS_MAX);
+    for (i = 0; i < n; i++) {
+        cJSON *item = cJSON_CreateObject();
+        if (!item) {
+            break;
+        }
+        cJSON_AddStringToObject(item, "name", stats[i].name);
+        cJSON_AddNumberToObject(item, "cpu", stats[i].cpu_pct);
+        cJSON_AddNumberToObject(item, "stack_used", stats[i].stack_used);
+        cJSON_AddNumberToObject(item, "stack_size", stats[i].stack_size);
+        cJSON_AddNumberToObject(item, "stack_pct", stats[i].stack_pct);
+        cJSON_AddNumberToObject(item, "prio", stats[i].prio);
+        cJSON_AddItemToArray(tasks, item);
+    }
+    cJSON_AddItemToObject(data, "tasks", tasks);
+
     return protocol_send_json(hs, HTTP_OK, "ok", data);
 }
 
@@ -339,7 +554,9 @@ int logExport(void *conn, void *args)
     // CUSTOM_ASSERT(!log_str, return RET_ERR);
     // memset_s(log_str, LOG_BUF_MAX_SIZE, 0, LOG_BUF_MAX_SIZE);
 
-    readLogAll(resp, LOG_TEXT_MAX);
+    /* /export 是整段文本，超过 TCP_SND_BUF(~5.8KB) 会被对端断开；
+     * 网页端已改为分页查询导出，这里只保留最近的 4KB 供直接访问。 */
+    readLogAll(resp, 4096);
     PROTOCOL_DEBUG("log_str:%s\n", resp);
 
     // snprintf(resp, LOG_BUF_MAX_SIZE + 256,
@@ -459,8 +676,29 @@ int wifiConfig(void *conn, void *args)
         cJSON_AddStringToObject(payload, "error", "");
 #endif
         cJSON_AddStringToObject(payload, "ssid", nv_ssid);
-        cJSON_AddStringToObject(payload, "psk", nv_psk);
-        cJSON_AddStringToObject(payload, "password", nv_psk);
+        cJSON_AddBoolToObject(payload, "has_psk", nv_psk[0] != '\0');
+#if defined(CONFIG_APP_ESP8266)
+        {
+            int rssi = 0;
+            int channel = 0;
+            unsigned char dhcp = 1;
+            char ip[20] = {0};
+            char gw[20] = {0};
+            char mask[20] = {0};
+            char ver[96] = {0};
+
+            ESP8266_GetStatusRaw(&rssi, &channel,
+                                 ip, sizeof(ip), gw, sizeof(gw),
+                                 mask, sizeof(mask), ver, sizeof(ver), &dhcp);
+            cJSON_AddNumberToObject(payload, "rssi", rssi);
+            cJSON_AddNumberToObject(payload, "channel", channel);
+            cJSON_AddBoolToObject(payload, "dhcp", dhcp != 0);
+            cJSON_AddStringToObject(payload, "ip", ip);
+            cJSON_AddStringToObject(payload, "gw", gw);
+            cJSON_AddStringToObject(payload, "mask", mask);
+            cJSON_AddStringToObject(payload, "at_version", ver);
+        }
+#endif
         return protocol_send_json(hs, HTTP_OK, "ok", payload);
     }
 
@@ -470,11 +708,17 @@ int wifiConfig(void *conn, void *args)
         cJSON *data = NULL;
         cJSON *ssid = NULL;
         cJSON *psk = NULL;
+        cJSON *item = NULL;
         const char *ssid_str = NULL;
         const char *psk_str = NULL;
+        const char *ip_str = "";
+        const char *gw_str = "";
+        const char *mask_str = "";
+        const char *dns_str = "";
         size_t ssid_len;
         size_t psk_len;
         int persist_ok;
+        int use_dhcp = 1;
 
         if (NULL == hs->pkt || hs->pkt[0] == '\0') {
             os_debug("wifiConfig empty body method=%u recved=%lu\r\n",
@@ -509,34 +753,80 @@ int wifiConfig(void *conn, void *args)
             return protocol_send_json(hs, HTTP_BAD_REQUEST, "bad ssid", NULL);
         }
 
+        /* 密码可选：留空表示沿用旧密码，不再要求每次回填明文 */
         psk = cJSON_GetObjectItem(data, "psk");
         if (!psk) {
             psk = cJSON_GetObjectItem(data, "password");
         }
-        if (!psk || !cJSON_IsString(psk) || !psk->valuestring) {
-            cJSON_Delete(root);
-            return protocol_send_json(hs, HTTP_BAD_REQUEST, "missing psk", NULL);
+        psk_str = NULL;
+        if (psk && cJSON_IsString(psk) && psk->valuestring && psk->valuestring[0]) {
+            psk_str = psk->valuestring;
+            psk_len = strlen(psk_str);
+            if (psk_len > ESP8266_PSK_MAX) {
+                cJSON_Delete(root);
+                return protocol_send_json(hs, HTTP_BAD_REQUEST, "bad psk", NULL);
+            }
+        } else {
+            psk_len = strlen(nv_psk);
         }
-        psk_str = psk->valuestring;
-        psk_len = strlen(psk_str);
-        if (psk_len > ESP8266_PSK_MAX) {
+
+        item = cJSON_GetObjectItem(data, "dhcp");
+        if (item) {
+            if (item->type == cJSON_True) {
+                use_dhcp = 1;
+            } else if (item->type == cJSON_False) {
+                use_dhcp = 0;
+            } else if (cJSON_IsNumber(item)) {
+                use_dhcp = (item->valueint != 0) ? 1 : 0;
+            } else if (cJSON_IsString(item) && item->valuestring) {
+                use_dhcp = (item->valuestring[0] == '0' || item->valuestring[0] == 'f' ||
+                            item->valuestring[0] == 'F') ? 0 : 1;
+            }
+        }
+        item = cJSON_GetObjectItem(data, "ip");
+        if (item && cJSON_IsString(item) && item->valuestring) {
+            ip_str = item->valuestring;
+        }
+        item = cJSON_GetObjectItem(data, "gw");
+        if (item && cJSON_IsString(item) && item->valuestring) {
+            gw_str = item->valuestring;
+        }
+        item = cJSON_GetObjectItem(data, "mask");
+        if (item && cJSON_IsString(item) && item->valuestring) {
+            mask_str = item->valuestring;
+        }
+        item = cJSON_GetObjectItem(data, "dns");
+        if (item && cJSON_IsString(item) && item->valuestring) {
+            dns_str = item->valuestring;
+        }
+        if (!use_dhcp && (!ip_str[0] || !gw_str[0] || !mask_str[0])) {
             cJSON_Delete(root);
-            return protocol_send_json(hs, HTTP_BAD_REQUEST, "bad psk", NULL);
+            return protocol_send_json(hs, HTTP_BAD_REQUEST,
+                                      "static IP needs ip/gw/mask", NULL);
+        }
+        if (strlen(ip_str) > 19 || strlen(gw_str) > 19 ||
+            strlen(mask_str) > 19 || strlen(dns_str) > 19) {
+            cJSON_Delete(root);
+            return protocol_send_json(hs, HTTP_BAD_REQUEST, "IP field too long", NULL);
         }
 
         setEsp8266Ssid((char *)ssid_str);
-        setEsp8266Psk((char *)psk_str);
+        if (psk_str) {
+            setEsp8266Psk((char *)psk_str);
+        }
+        ESP8266_SetIpConfigRaw((unsigned char)use_dhcp, ip_str, gw_str, mask_str, dns_str);
         persist_ok = (ESP8266_WifiCredSave() == 0) ? 1 : 0;
-        os_debug("wifiConfig: ssid_len=%u psk_len=%u persist=%d\r\n",
-                 (unsigned)ssid_len, (unsigned)psk_len, persist_ok);
+        os_debug("wifiConfig: ssid_len=%u psk_len=%u dhcp=%d persist=%d\r\n",
+                 (unsigned)ssid_len, (unsigned)psk_len, use_dhcp, persist_ok);
         ESP8266_RequestWifiReconfig();
+        log_event(LOG_TYPE_OP, LOG_MOD_DEVCFG, "wifi config changed");
 
         payload = cJSON_CreateObject();
         if (payload) {
             cJSON_AddStringToObject(payload, "apply", "async");
             cJSON_AddStringToObject(payload, "ssid", getEsp8266Ssid());
-            cJSON_AddStringToObject(payload, "psk", getEsp8266Psk());
-            cJSON_AddStringToObject(payload, "password", getEsp8266Psk());
+            cJSON_AddBoolToObject(payload, "has_psk", getEsp8266Psk()[0] != '\0');
+            cJSON_AddBoolToObject(payload, "dhcp", use_dhcp != 0);
             cJSON_AddStringToObject(payload, "state", ESP8266_WifiApplyStateStr());
             cJSON_AddNumberToObject(payload, "persist", persist_ok);
         }
@@ -567,12 +857,133 @@ int logInfoV2(void *conn, void *args)
 }
 
 
+
+/* ==================== 日志查询（Web） ==================== */
+
+/* POST /protocol/logManage/query
+ * {"type":"event|operation|exception|all","offset":0,"limit":50} */
+int logQuery(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    cJSON *req = NULL;
+    cJSON *data = NULL;
+    cJSON *items = NULL;
+    const char *tstr = "all";
+    uint32_t offset = 0;
+    uint32_t limit = 20;
+    uint32_t total = 0;
+    int type = -1;
+    char *buf = NULL;
+    const uint32_t cap = 24576u;
+
+    (void)args;
+    CUSTOM_ASSERT(NULL == hs, return HTTP_BAD_REQUEST);
+
+    if (hs->pkt && hs->pkt[0]) {
+        req = cJSON_Parse(hs->pkt);
+        if (req) {
+            cJSON *t = cJSON_GetObjectItem(req, "type");
+            cJSON *o = cJSON_GetObjectItem(req, "offset");
+            cJSON *l = cJSON_GetObjectItem(req, "limit");
+
+            if (cJSON_IsString(t) && t->valuestring) {
+                tstr = t->valuestring;
+            }
+            if (cJSON_IsNumber(o) && o->valuedouble >= 0) {
+                offset = (uint32_t)o->valuedouble;
+            }
+            if (cJSON_IsNumber(l) && l->valuedouble > 0) {
+                limit = (uint32_t)l->valuedouble;
+            }
+        }
+    }
+    if (strcmp(tstr, "event") == 0) {
+        type = LOG_TYPE_EVENT;
+    } else if (strcmp(tstr, "operation") == 0 || strcmp(tstr, "op") == 0) {
+        type = LOG_TYPE_OP;
+    } else if (strcmp(tstr, "exception") == 0 || strcmp(tstr, "exc") == 0) {
+        type = LOG_TYPE_EXC;
+    }
+    if (limit == 0u) {
+        limit = 20u;
+    }
+    /* 响应要能塞进 TCP_SND_BUF(≈5.8KB)：20 条最长日志也远小于它 */
+    if (limit > 20u) {
+        limit = 20u;
+    }
+
+    buf = (char *)os_malloc(cap);
+    if (buf == NULL) {
+        cJSON_Delete(req);
+        return protocol_send_json(hs, HTTP_BAD_REQUEST, "oom", NULL);
+    }
+    if (log_query(type, offset, limit, buf, cap, &total) != 0) {
+        os_free(buf);
+        cJSON_Delete(req);
+        return protocol_send_json(hs, HTTP_BAD_REQUEST, "log busy", NULL);
+    }
+    items = cJSON_Parse(buf);
+    os_free(buf);
+
+    data = cJSON_CreateObject();
+    if (data == NULL) {
+        if (items) {
+            cJSON_Delete(items);
+        }
+        cJSON_Delete(req);
+        return HTTP_BAD_REQUEST;
+    }
+    cJSON_AddNumberToObject(data, "total", (double)total);
+    cJSON_AddNumberToObject(data, "offset", (double)offset);
+    cJSON_AddNumberToObject(data, "limit", (double)limit);
+    cJSON_AddItemToObject(data, "items", items ? items : cJSON_CreateArray());
+    cJSON_Delete(req);
+    return protocol_send_json(hs, HTTP_OK, "ok", data);
+}
+
+/* POST /protocol/logManage/stats */
+int logStats(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    uint32_t cnt[LOG_TYPE_MAX];
+    cJSON *data = NULL;
+
+    (void)args;
+    CUSTOM_ASSERT(NULL == hs, return HTTP_BAD_REQUEST);
+    if (log_stats(cnt) != 0) {
+        return protocol_send_json(hs, HTTP_BAD_REQUEST, "log busy", NULL);
+    }
+    data = cJSON_CreateObject();
+    if (data == NULL) {
+        return HTTP_BAD_REQUEST;
+    }
+    cJSON_AddNumberToObject(data, "event", (double)cnt[LOG_TYPE_EVENT]);
+    cJSON_AddNumberToObject(data, "operation", (double)cnt[LOG_TYPE_OP]);
+    cJSON_AddNumberToObject(data, "exception", (double)cnt[LOG_TYPE_EXC]);
+    cJSON_AddNumberToObject(data, "total",
+                            (double)(cnt[LOG_TYPE_EVENT] + cnt[LOG_TYPE_OP] + cnt[LOG_TYPE_EXC]));
+    return protocol_send_json(hs, HTTP_OK, "ok", data);
+}
+
+/* POST /protocol/logManage/reset */
+int logReset(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+
+    (void)args;
+    CUSTOM_ASSERT(NULL == hs, return HTTP_BAD_REQUEST);
+    log_reset();
+    log_event(LOG_TYPE_OP, LOG_MOD_SYS, "log reset");
+    return protocol_send_json(hs, HTTP_OK, "ok", NULL);
+}
+
 /* 根节点数组 */
 node_t root_node[] = {
     {"system", NULL, NULL, systems, METHOD_GET, "系统调用"},
     {"logManage", NULL, NULL, log, METHOD_GET, "日志"},
     {"network", network, NULL, NULL, METHOD_GET | METHOD_POST, "网络参数"},
     {"wifi", wifiConfig, NULL, wifi, METHOD_GET | METHOD_POST, "无线参数"},
+    {"telnet", NULL, NULL, telnet_nodes, METHOD_GET | METHOD_POST, "终端"},
     {"/root_node", NULL, NULL, NULL, METHOD_GET, "hello"},
 };
 
@@ -580,19 +991,223 @@ static node_t log[] = {
     {"export", logExport, root_node, NULL, METHOD_GET, NULL},
     {"config", NULL, root_node, logConfig, METHOD_GET, NULL},
     {"info", logInfo, root_node, NULL, METHOD_GET, NULL},
+    {"query", logQuery, root_node, NULL, METHOD_GET | METHOD_POST, NULL},
+    {"stats", logStats, root_node, NULL, METHOD_GET | METHOD_POST, NULL},
+    {"reset", logReset, root_node, NULL, METHOD_POST, NULL},
     {"/logInfo",NULL, NULL, NULL, METHOD_GET, NULL},
 };
 
 static node_t systems[] = {
     {"config", systemConfig, root_node, NULL, METHOD_GET, NULL},
     {"info", systemInfo, root_node, NULL, METHOD_GET, NULL},
+    {"tasks", systemTasks, root_node, NULL, METHOD_GET, NULL},
+    {"weather", systemWeather, root_node, NULL, METHOD_GET | METHOD_POST, NULL},
     {"ota", systemOtaStatus, root_node, NULL, METHOD_GET, NULL},
     {"/system", NULL, NULL, NULL, METHOD_GET, NULL},
 };
 
+static const char *wifi_auth_name(unsigned ecn)
+{
+    switch (ecn) {
+    case 0: return "开放";
+    case 1: return "WEP";
+    case 2: return "WPA";
+    case 3: return "WPA2";
+    case 4: return "WPA/WPA2";
+    default: return "?";
+    }
+}
+
+/* GET /protocol/wifi/scan  读上次结果；POST 让 esp8266 任务去扫，不在网页线程里等 AT */
+static int wifiScan(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    cJSON *payload = NULL;
+    cJSON *arr = NULL;
+    unsigned i;
+
+    (void)args;
+    if (hs == NULL) {
+        return HTTP_BAD_REQUEST;
+    }
+
+#if !defined(CONFIG_APP_ESP8266)
+    if (hs->http_method == METHOD_POST) {
+        return protocol_send_json(hs, HTTP_OK, "esp8266 disabled", NULL);
+    }
+    payload = cJSON_CreateObject();
+    if (!payload) {
+        return HTTP_BAD_REQUEST;
+    }
+    cJSON_AddStringToObject(payload, "state", "disabled");
+    cJSON_AddStringToObject(payload, "error", "");
+    cJSON_AddItemToObject(payload, "aps", cJSON_CreateArray());
+    return protocol_send_json(hs, HTTP_OK, "ok", payload);
+#else
+    {
+        esp8266_ap_t aps[8];
+        char err[40];
+        const char *st;
+        unsigned n;
+
+        if (hs->http_method == METHOD_POST) {
+            ESP8266_RequestWifiScan();
+        }
+        memset(err, 0, sizeof(err));
+        st = ESP8266_WifiScanStateStr();
+        n = ESP8266_WifiScanCopy(aps, 8, err, sizeof(err));
+        payload = cJSON_CreateObject();
+        if (!payload) {
+            return HTTP_BAD_REQUEST;
+        }
+        cJSON_AddStringToObject(payload, "state", st ? st : "idle");
+        cJSON_AddStringToObject(payload, "error", err);
+        arr = cJSON_CreateArray();
+        if (!arr) {
+            cJSON_Delete(payload);
+            return HTTP_BAD_REQUEST;
+        }
+        for (i = 0; i < n; i++) {
+            cJSON *it = cJSON_CreateObject();
+            if (!it) {
+                continue;
+            }
+            cJSON_AddStringToObject(it, "ssid", aps[i].ssid);
+            cJSON_AddNumberToObject(it, "rssi", aps[i].rssi);
+            cJSON_AddStringToObject(it, "auth", wifi_auth_name(aps[i].ecn));
+            cJSON_AddNumberToObject(it, "ch", aps[i].channel);
+            cJSON_AddItemToArray(arr, it);
+        }
+        cJSON_AddItemToObject(payload, "aps", arr);
+        return protocol_send_json(hs, HTTP_OK, "ok", payload);
+    }
+#endif
+}
+
 static node_t wifi[] = {
     {"config", wifiConfig, root_node, NULL, METHOD_GET | METHOD_POST, NULL},
+    {"scan", wifiScan, root_node, NULL, METHOD_GET | METHOD_POST, NULL},
     {"/wifi", NULL, NULL, NULL, METHOD_GET, NULL},
+};
+
+/* 输出里可能有 0 和终端控制字节，JSON 字符串会截断，所以用十六进制。 */
+static void bytes_to_hex(const unsigned char *src, unsigned n, char *dst)
+{
+    static const char hexd[] = "0123456789abcdef";
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        dst[i * 2U] = hexd[src[i] >> 4];
+        dst[i * 2U + 1U] = hexd[src[i] & 0x0f];
+    }
+    dst[n * 2U] = '\0';
+}
+
+/* 十六进制 400 字节约 800 字符，加上信封仍低于 PROTOCOL_SEND_BUF_SIZE（1024）。 */
+#define TELNET_OUT_RAW 400
+
+/* POST /protocol/telnet/out  {"seq":N,"text":"..."}
+ * text 是这次按键，和取输出放在同一次请求里。shell 在别的任务里跑，
+ * 这次回复里通常还没有这些键的回显，页面会马上再取。 */
+static int telnetOut(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    cJSON *root = NULL;
+    cJSON *data = NULL;
+    cJSON *seqj = NULL;
+    cJSON *textj = NULL;
+    unsigned char raw[TELNET_OUT_RAW];
+    char hex[TELNET_OUT_RAW * 2 + 1];
+    uint32_t seq = 0;
+    unsigned n;
+    int skipped = 0;
+    int busy = 0;
+
+    (void)args;
+    if (hs == NULL) {
+        return HTTP_BAD_REQUEST;
+    }
+    if (hs->pkt && hs->pkt[0] == '{') {
+        root = cJSON_Parse(hs->pkt);
+        if (root) {
+            seqj = cJSON_GetObjectItem(root, "seq");
+            if (seqj && cJSON_IsNumber(seqj) && seqj->valuedouble >= 0) {
+                seq = (uint32_t)seqj->valuedouble;
+            }
+            textj = cJSON_GetObjectItem(root, "text");
+            if (textj && cJSON_IsString(textj) && textj->valuestring &&
+                textj->valuestring[0]) {
+                if (webterm_type(textj->valuestring,
+                                 (unsigned)strlen(textj->valuestring)) != 0) {
+                    busy = 1;
+                }
+            }
+            cJSON_Delete(root);
+        }
+    }
+
+    n = webterm_copy(&seq, raw, sizeof(raw), &skipped);
+    bytes_to_hex(raw, n, hex);
+    data = cJSON_CreateObject();
+    if (!data) {
+        return HTTP_BAD_REQUEST;
+    }
+    cJSON_AddNumberToObject(data, "seq", (double)seq);
+    cJSON_AddStringToObject(data, "hex", hex);
+    cJSON_AddNumberToObject(data, "skipped", skipped);
+    cJSON_AddNumberToObject(data, "more", (n == sizeof(raw)) ? 1 : 0);
+    if (busy) {
+        cJSON_AddNumberToObject(data, "busy", 1);
+    }
+    return protocol_send_json(hs, HTTP_OK, "ok", data);
+}
+
+/* POST /protocol/telnet/in  {"text":"..."}  按键交给 shell 任务，不在本线程执行命令 */
+static int telnetIn(void *conn, void *args)
+{
+    struct http_state *hs = (struct http_state *)conn;
+    cJSON *root = NULL;
+    cJSON *text = NULL;
+    const char *s;
+    unsigned left;
+
+    (void)args;
+    if (hs == NULL || hs->pkt == NULL || hs->pkt[0] == '\0') {
+        return protocol_send_json(hs, HTTP_BAD_REQUEST, "empty body", NULL);
+    }
+    root = cJSON_Parse(hs->pkt);
+    if (!root) {
+        return protocol_send_json(hs, HTTP_BAD_REQUEST, "JSON parse error", NULL);
+    }
+    text = cJSON_GetObjectItem(root, "text");
+    if (!text || !cJSON_IsString(text) || text->valuestring == NULL) {
+        cJSON_Delete(root);
+        return protocol_send_json(hs, HTTP_BAD_REQUEST, "missing text", NULL);
+    }
+
+    s = text->valuestring;
+    left = (unsigned)strlen(s);
+    if (left > 192U) {
+        left = 192U;
+    }
+    while (left) {
+        unsigned chunk = (left > 64U) ? 64U : left;
+
+        if (webterm_type(s, chunk) != 0) {
+            cJSON_Delete(root);
+            return protocol_send_json(hs, HTTP_BAD_REQUEST, "busy", NULL);
+        }
+        s += chunk;
+        left -= chunk;
+    }
+    cJSON_Delete(root);
+    return protocol_send_json(hs, HTTP_OK, "ok", NULL);
+}
+
+static node_t telnet_nodes[] = {
+    {"out", telnetOut, root_node, NULL, METHOD_GET | METHOD_POST, NULL},
+    {"in", telnetIn, root_node, NULL, METHOD_POST, NULL},
+    {"/telnet", NULL, NULL, NULL, METHOD_GET, NULL},
 };
 
 static node_t logConfig[] = {

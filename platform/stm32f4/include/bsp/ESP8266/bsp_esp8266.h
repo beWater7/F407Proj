@@ -176,6 +176,41 @@ const char *ESP8266_WifiApplyError(void);
 void ESP8266_WifiApplySet(wifi_apply_state_t st, const char *err);
 int ESP8266_WifiCredLoad(void);
 int ESP8266_WifiCredSave(void);
+
+/* 静态 IP / 状态缓存：AT 查询只允许在 esp8266 任务里做，
+ * 网页线程只读这里的内存快照，避免阻塞 lwIP。 */
+typedef struct {
+    uint8_t dhcp;         /* 1=DHCP，0=静态 IP */
+    char ip[20];
+    char gw[20];
+    char mask[20];
+    char dns[20];
+} esp8266_ip_cfg_t;
+
+typedef struct {
+    int  rssi;
+    int  channel;
+    char ip[20];
+    char gw[20];
+    char mask[20];
+    char version[96];
+    uint8_t dhcp;
+} esp8266_status_t;
+
+void ESP8266_SetIpConfig(const esp8266_ip_cfg_t *cfg);
+void ESP8266_GetIpConfig(esp8266_ip_cfg_t *cfg);
+void ESP8266_GetStatus(esp8266_status_t *st);
+bool ESP8266_JoinAPEx(const char *ssid, const char *psk, bool wait_ip,
+                      char *err, unsigned err_len);
+bool ESP8266_SetDhcp(bool enable);
+bool ESP8266_ApplyStaticIp(const char *ip, const char *gw, const char *mask,
+                           const char *dns, bool save);
+bool ESP8266_LoadIpConfig(void);
+void ESP8266_QueryStatus(void);
+void ESP8266_SetBaud(uint32_t baud);
+bool ESP8266_AtProbe(void);
+uint8_t ESP8266_IpConfigLoaded(void);
+uint8_t ESP8266_TakeIpConfigDirty(void);
 #endif
 
 

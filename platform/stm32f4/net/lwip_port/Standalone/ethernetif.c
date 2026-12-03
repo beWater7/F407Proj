@@ -41,6 +41,20 @@
 
 QueueHandle_t s_xSemaphore;
 
+/* ETH 收发字节计数：网页模块状态用，只在数据面上做一次加法。 */
+static volatile uint32_t s_eth_rx_bytes;
+static volatile uint32_t s_eth_tx_bytes;
+
+void ethernetif_get_stats(uint32_t *rx_bytes, uint32_t *tx_bytes)
+{
+  if (rx_bytes != NULL) {
+    *rx_bytes = s_eth_rx_bytes;
+  }
+  if (tx_bytes != NULL) {
+    *tx_bytes = s_eth_tx_bytes;
+  }
+}
+
 #define POLL_INTERVAL 100  // 每100毫秒轮询一次
 #define NETIF_IN_TASK_STACK_SIZE 512
 #define NETIF_IN_TASK_PRIORITY 7
@@ -177,6 +191,10 @@ low_level_init(struct netif *netif)
 static err_t low_level_output(struct netif *netif, struct pbuf *p)
 {
   err_t errval;
+
+  if (p != NULL) {
+    s_eth_tx_bytes += p->tot_len;
+  }
   struct pbuf *q;
   u8 *buffer =  (u8 *)(DMATxDescToSet->Buffer1Addr);
   __IO ETH_DMADESCTypeDef *DmaTxDesc;
@@ -355,6 +373,7 @@ void ethernetif_input(struct netif *netif)
 
   /* if no packet could be read, silently ignore this */
   if (p == NULL) return;
+  s_eth_rx_bytes += p->tot_len;
 
   /* entry point to the LwIP stack */
   if (netif->input(p, netif) != ERR_OK) {
@@ -378,6 +397,7 @@ void ethernetif_input(struct netif *netif)
 			/* points to packet payload, which starts with an Ethernet header */
 			if (p != NULL)
 			{
+				s_eth_rx_bytes += p->tot_len;
 				/* tcpip_input 会投递邮箱，绝不能放在 taskENTER_CRITICAL 内 */
 				if (netif->input(p, netif) != ERR_OK)
 				{

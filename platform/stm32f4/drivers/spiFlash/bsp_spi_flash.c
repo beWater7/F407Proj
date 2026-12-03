@@ -128,8 +128,18 @@ static void SPI_FLASH_DMA_StreamsStop(void)
     SPI_I2S_DMACmd(FLASH_SPI, SPI_I2S_DMAReq_Tx | SPI_I2S_DMAReq_Rx, DISABLE);
     DMA_Cmd(SPI_FLASH_DMA_RX_STREAM, DISABLE);
     DMA_Cmd(SPI_FLASH_DMA_TX_STREAM, DISABLE);
-    while (DMA_GetCmdStatus(SPI_FLASH_DMA_RX_STREAM) != DISABLE) { }
-    while (DMA_GetCmdStatus(SPI_FLASH_DMA_TX_STREAM) != DISABLE) { }
+    {
+        uint32_t spins = 0;
+        while (DMA_GetCmdStatus(SPI_FLASH_DMA_RX_STREAM) != DISABLE ||
+               DMA_GetCmdStatus(SPI_FLASH_DMA_TX_STREAM) != DISABLE) {
+            if ((++spins & 0x3FFu) == 0u) {
+                IWDG->KR = 0xAAAAU;
+            }
+            if (spins > 2000000u) {
+                break;
+            }
+        }
+    }
     DMA_ClearFlag(SPI_FLASH_DMA_RX_STREAM, SPI_FLASH_DMA_RX_FLAGS);
     DMA_ClearFlag(SPI_FLASH_DMA_TX_STREAM, SPI_FLASH_DMA_TX_FLAGS);
 }

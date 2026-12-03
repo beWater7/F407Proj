@@ -16,6 +16,7 @@ MEMORY
 {
   RAM   (xrw)     : ORIGIN = 0x20000000, LENGTH = 64K      /* loader 运行区，低 64K */
   PSRAM (xrw)     : ORIGIN = 0x6C000000, LENGTH = 1020K
+  CCM   (xrw)     : ORIGIN = 0x10000000, LENGTH = 64K      /* 内核紧耦合 RAM，PSRAM 坏时的可靠缓冲 */
 }
 
 _estack = 0x20020000;   /* 128K SRAM 顶部 */
@@ -62,6 +63,15 @@ SECTIONS
     _ebss = .;
     _end = .;
   } > RAM
+
+  /* CCM RAM：upg 的 loader 段缓冲，避免依赖外部 PSRAM */
+  .ccmram (NOLOAD) :
+  {
+    . = ALIGN(8);
+    *(.ccmram)
+    *(.ccmram*)
+    . = ALIGN(8);
+  } > CCM
 
   .heap (NOLOAD) :
   {

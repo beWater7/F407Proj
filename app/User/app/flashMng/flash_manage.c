@@ -792,6 +792,37 @@ void FlashPartition_Init(STORAGE_CTRL_PTR self, STORAGE_PART_INFO_PTR pStPartInf
  * @brief    用设备树(dts)分区表覆盖 spi_flash_table 的 addr/size/flags
  * @note     dts 未描述的分区保持代码默认值(前向兼容); 返回应用到分区数
  *****************************************************/
+static int dts_layout_matches(void)
+{
+    const dts_node_t *pn = dts_find_by_name("partitions");
+    uint32_t layout = 0;
+
+    if (pn == NULL || dts_prop_u32(pn, "layout", &layout) != 0) {
+        return 0;
+    }
+    return layout == SPI_LAYOUT_VERSION;
+}
+
+/* 固件表里每个有名字的分区，设备树里都要有。缺一个就说明这棵树和这份固件不是一套。 */
+static int dts_has_firmware_parts(void)
+{
+    int i;
+
+    for (i = 0; i < SPI_FLASH_PART_MAX; i++) {
+        const char *name = spi_flash_table[i].name;
+        const dts_node_t *n;
+
+        if (name == NULL || name[0] == '\0') {
+            continue;
+        }
+        n = dts_find_by_name(name);
+        if (n == NULL || n->reg_size == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int dts_apply_partitions(void)
 {
     int i;
@@ -803,32 +834,36 @@ int dts_apply_partitions(void)
         return -1;
     }
 
-    /* 布局版本闸门：SPI 里的 dtb 可能还是旧布局。
-     * 版本不符就整份不采纳，退回固件内置表（编译期 SPI_LAYOUT_VERSION）。
-     * 否则新固件会把 OTA 镜像按旧地址写进 media 区。 */
-    {
-        const dts_node_t *pn = dts_find_by_name("partitions");
-        uint32_t layout = 0;
-
-        if (pn == NULL || dts_prop_u32(pn, "layout", &layout) != 0) {
-            os_printf(KERN_WARN "dts_apply: dtb 无 layout 版本(旧布局), 改用固件内置分区表\r\n");
-            return -1;
-        }
-        if (layout != SPI_LAYOUT_VERSION) {
-            os_printf(KERN_WARN "dts_apply: dtb 布局版本 %lu != 固件 %lu, "
-                      "改用固件内置分区表\r\n",
-                      (unsigned long)layout, (unsigned long)SPI_LAYOUT_VERSION);
+    /* SPI 上的旧 dtb CRC 仍有效，dts_load_default 会优先用它。
+     * 布局版本或分区名和固件对不上时，改绑内置表并写回主槽，
+     * 否则每次上电都对着旧树告警，分区地址也不会跟着新表走。 */
+    if (dts_source() == DTS_SRC_FLASH &&
+        (!dts_layout_matches() || !dts_has_firmware_parts())) {
+        os_printf(KERN_WARN "dts_apply: SPI dtb stale, install builtin layout %lu\r\n",
+                  (unsigned long)SPI_LAYOUT_VERSION);
+        if (dts_install_builtin() != 0) {
+            os_printf(KERN_WARN "dts_apply: builtin dtb load failed\r\n");
             return -1;
         }
     }
 
+    if (!dts_layout_matches()) {
+        os_printf(KERN_WARN "dts_apply: builtin layout != firmware %lu, keep code defaults\r\n",
+                  (unsigned long)SPI_LAYOUT_VERSION);
+        return -1;
+    }
+
     for (i = 0; i < SPI_FLASH_PART_MAX; i++) {
-        const dts_node_t *n = dts_find_by_name(spi_flash_table[i].name);
+        const char *name = spi_flash_table[i].name;
+        const dts_node_t *n;
         uint32_t crc = 0;
 
+        if (name == NULL || name[0] == '\0') {
+            continue;
+        }
+        n = dts_find_by_name(name);
         if (n == NULL || n->reg_size == 0) {
-            os_debug("dts_apply: 分区 '%s' 未在 dts 中描述, 保持代码默认\n",
-                     spi_flash_table[i].name);
+            os_debug("dts_apply: part '%s' not in dts, keep code default\n", name);
             continue;
         }
         spi_flash_table[i].start_addr = n->reg_addr;

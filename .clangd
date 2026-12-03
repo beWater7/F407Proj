@@ -1,36 +1,61 @@
-# clangd：app / loader / boot 各用各的 compile_commands.json
+# clangd：app / loader / boot / 每个 demo 各用各的 compile_commands.json
 # 生成：./tools/gen-compdb.sh
 #
-# 不要在仓库根目录放一份合并的 compile_commands.json，
-# 也不要给 clangd 设 --compile-commands-dir=<仓库根>，否则同名函数会串跳。
-# platform/、component/、common/ 是跟着 app 编的，默认走 app 的数据库。
+# 不要在仓库根目录放合并的 compile_commands.json，
+# 也不要用 `PathMatch: .*` 这种通配片段来设 CompilationDatabase：
+# 实测（clangd 21）通配片段会压过所有具体片段，结果 boot / loader / demos
+# 全部落到 app 的数据库——跨文件还能跳，一进 include 就"找不到定义"。
+# 所以这里每个片段都必须写得具体，互不重叠。
+#
+# demos/* 是各自独立的固件（不同 -I、不同宏，如 LV_CONF_INCLUDE_SIMPLE），
+# 必须一 demo 一库。
 
 CompileFlags:
-  QueryDriver: **/arm-none-eabi-gcc
   Add:
     - -Wno-unknown-warning-option
 
 ---
+# 产品固件：app 自己编；platform/component/common 是跟着 app 编的。
+# component/lvgl 除外——产品固件不编 LVGL，只有 lcd demo 编。
 If:
-  PathMatch: .*
-  PathExclude: .*/(loader|boot)/.*
+  PathMatch: (app|platform|component|common)/.*
+  PathExclude: component/lvgl/.*
 CompileFlags:
   CompilationDatabase: app
 
 ---
+# LVGL 只有 demos/lcd 在编，跟着它的库走
 If:
-  PathMatch: .*/demos/.*
+  PathMatch: component/lvgl/.*
 CompileFlags:
   CompilationDatabase: demos/lcd
 
 ---
 If:
-  PathMatch: .*/loader/.*
+  PathMatch: loader/.*
 CompileFlags:
   CompilationDatabase: loader
 
 ---
 If:
-  PathMatch: .*/boot/.*
+  PathMatch: boot/.*
 CompileFlags:
   CompilationDatabase: boot
+
+---
+If:
+  PathMatch: demos/lcd/.*
+CompileFlags:
+  CompilationDatabase: demos/lcd
+
+---
+If:
+  PathMatch: demos/digit/.*
+CompileFlags:
+  CompilationDatabase: demos/digit
+
+---
+If:
+  PathMatch: demos/lowpower/.*
+CompileFlags:
+  CompilationDatabase: demos/lowpower

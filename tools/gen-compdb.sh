@@ -1,6 +1,6 @@
 #!/bin/sh
-# 为 app / loader / boot 分别生成 compile_commands.json（bear）
-# 两套库互不合并，clangd 按当前文件所在树跳转，避免同名函数串到另一边。
+# 为 app / loader / boot / demos/* 分别生成 compile_commands.json（bear）
+# 每套固件互不合并，clangd 按当前文件所在树跳转，避免同名函数串到另一边。
 set -e
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,7 +25,24 @@ gen_one() {
   echo "    wrote $dir/compile_commands.json ($n entries)"
 }
 
+# 每个 demo 是独立固件：头文件路径、宏（如 LV_CONF_INCLUDE_SIMPLE）都不同，
+# 共用一份库会让 clangd 解析不了 include，表现为"找不到函数定义"。
+gen_demos() {
+  for mk in "$ROOT"/demos/*/Makefile; do
+    [ -f "$mk" ] || continue
+    d="$(basename "$(dirname "$mk")")"
+    proj="$(sed -n 's/^PROJECT[[:space:]]*:=[[:space:]]*//p' "$mk" | head -1)"
+    if [ -z "$proj" ]; then
+      echo "    skip demos/$d (no PROJECT in Makefile)"
+      continue
+    fi
+    gen_one "demos/$d" "build/$proj.elf"
+  done
+}
+
 gen_one app build/app1.elf
 gen_one loader build/loader.elf
 gen_one boot build/boot.elf
+gen_demos
+
 echo "compdb ok. Reload clangd window if the editor is already open."

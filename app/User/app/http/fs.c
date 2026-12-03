@@ -66,7 +66,6 @@ static WebFileDesc gs_webFileDesc[] = {
   {"main.js",                          WEB_JS,   WEB_FILE_GZIP},
   {"moment.min.js",                    WEB_JS,   WEB_FILE_GZIP},
   {"style.css",                        WEB_CSS,  WEB_FILE_GZIP},
-  {"tailwindcss_3_4_17.js",            WEB_JS,   WEB_FILE_GZIP},
   {"esp8266.jpg",                      WEB_JPG },
 };
 
@@ -74,6 +73,8 @@ static WebFileDesc gs_webFileDesc[] = {
 
 static WebBinHeader gs_webBinHdr = {0};
 static uint8_t s_spi_web_tried;
+static uint32_t s_web_base;
+static uint8_t s_web_prefix;
 void parse_web_bin(uint8_t *data);
 
 /* 开机或升级后从 SPI 解析 web 头；空分区（0xFF）不解析，回落 ROM */
@@ -90,22 +91,36 @@ static int spi_web_header_ready(void)
         return 0;
     }
     s_spi_web_tried = 1;
-    memset(buf, 0, sizeof(buf));
-    n = SPI_FLASH_READ(PART_WEB, 0, (uint8_t *)buf, sizeof(buf));
-    if (n <= 0) {
-        return 0;
-    }
-    if ((uint8_t)buf[0] == 0xFFu) {
-        return 0;
-    }
-    for (i = 0; i < 8; i++) {
-        char c = buf[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-            return 0;
+    {
+        static const uint32_t bases[] = {0u, 0x1000u, 0x0F7Bu, 0x2000u};
+        unsigned bi;
+        for (bi = 0; bi < sizeof(bases) / sizeof(bases[0]); bi++) {
+            unsigned pre;
+            for (pre = 0; pre <= CRCCHECKSUMLEN; pre += CRCCHECKSUMLEN) {
+                uint32_t cnt;
+                memset(buf, 0, sizeof(buf));
+                n = SPI_FLASH_READ(PART_WEB, bases[bi] + pre, (uint8_t *)buf, sizeof(buf));
+                if (n <= 0) {
+                    continue;
+                }
+                cnt = *((uint32_t *)buf);
+                if (cnt == 0 || cnt > MAX_FILES) {
+                    continue;
+                }
+                gs_webBinHdr.file_count = 0;
+                parse_web_bin((uint8_t *)buf);
+                if (gs_webBinHdr.file_count != 0) {
+                    s_web_base = bases[bi];
+                    s_web_prefix = (uint8_t)pre;
+                    os_printf("web base=0x%lX pre=%u cnt=%u\r\n",
+                              (unsigned long)s_web_base, (unsigned)pre,
+                              (unsigned)gs_webBinHdr.file_count);
+                    return 1;
+                }
+            }
         }
     }
-    parse_web_bin((uint8_t *)buf + CRCCHECKSUMLEN);
-    return (gs_webBinHdr.file_count != 0) ? 1 : 0;
+    return 0;
 }
 
 
@@ -151,66 +166,31 @@ void parse_web_bin(uint8_t* data)
 }
 
 
-void generate_http_header(char *header_html, size_t header_size, const char *content_type, const char *content_encoding, int content_length) 
-{
-    // 构建HTTP头部
-    snprintf(header_html, header_size,
-             "HTTP/1.1 200 OK\r\n"
-             "Server: lwIP/2.0.3d (http://savannah.nongnu.org/projects/lwip)\r\n"
-             "Connection: keep-alive\r\n"
-             "Content-Type: %s\r\n"
-             "Content-Encoding: %s\r\n"
-             "Content-Length: %d\r\n"
-             "Cache-Control: max-age=86400, private\r\n"   // browser cache time 86400 ==> 1 day
-             "\r\n",
-             content_type, content_encoding, content_length);
-}
-
-
-/* added by ldy */
+/*
+ * 打开只记下「这个文件在 SPI 的哪一段」。
+ * data 留空，httpd 看到空指针就会按发送窗口调用 fs_read_custom，
+ * 不再为整页申请内存。响应头由 LWIP_HTTPD_DYNAMIC_HEADERS 按扩展名生成。
+ */
 int fs_open_custom(struct fs_file *file, const char *name)
 {
-    static uint32 dwWebReadLen = 0;
-    #if WEB_CACHE_ENABLED
-    char *pTmp = NULL;
-    char *pRespData = NULL;
-    #endif
-    unsigned int dwWebFileCheckSum = 0;
-    (void)dwWebFileCheckSum;
-    unsigned int dwWebFileCheckSum2 = 0;
-    (void)dwWebFileCheckSum2;
-    #if WEB_FILE_CRC_CHECK
-    char byTmpBuff[CRCCHECKSUMLEN + WEB_BIN_HDR_SIZE] = {0};
-    #endif
     uint8 i = 0;
     uint8 byIndex = 0;
-    uint32 dwHttpHdrLen = 0;
-    char *ReadBuffer = NULL;
-    char header_html[256] = {0};
+    uint32_t file_size;
 
-    //os_debug("name: %s\r\n", name);
-    /* use array data */
-    if(byUseBinary)
-    {
+    if (byUseBinary) {
         return 0;
     }
 
-    /* find resource index */
-    for(i = 0; i < WEB_FILE_DESC_SIZE; i++)
-    {
-        if(0 == strcmp(name+1, gs_webFileDesc[i].byName))
-        {
+    for (i = 0; i < WEB_FILE_DESC_SIZE; i++) {
+        if (0 == strcmp(name + 1, gs_webFileDesc[i].byName)) {
             byIndex = i;
             break;
         }
     }
-    /* not found */
-    if(WEB_FILE_DESC_SIZE == i)
-    {
+    if (WEB_FILE_DESC_SIZE == i) {
         LOGW(LOG_MOD_HTTP, "%s not found!\r\n", name);
         return 0;
     }
-    file->fileIndex = byIndex;
 
     /* 升级后强制重解析；开机也尝试加载 SPI，避免只剩 ROM 保底页、没有 Wi-Fi 入口 */
     if (getWebUpgrade()) {
@@ -225,133 +205,42 @@ int fs_open_custom(struct fs_file *file, const char *name)
         return 0;
     }
 
-    {
-        uint32_t file_size = gs_webBinHdr.files[byIndex].size;
-        uint32_t need;
-
-        if (ota_heap_busy()) {
-            os_debug("OTA busy: skip open %s (save heap)\n", name);
-            return 0;
-        }
-
-        if (0 == file_size || file_size > HTTPD_WEB_FILE_LEN) {
-            os_debug("bad web file size %lu for %s\n",
-                     (unsigned long)file_size, name);
-            return 0;
-        }
-        need = file_size + sizeof(header_html);
-        ReadBuffer = os_malloc(need);
-        if(NULL == ReadBuffer)
-        {
-            os_debug("malloc failed! need=%lu free=%u\n",
-                     (unsigned long)need,
-                     (unsigned)os_heap_free());
-            return 0;
-        }
-        memset(ReadBuffer, 0, need);
-    }
-
-#if WEB_FILE_CRC_CHECK
-    //printf("1: %x  %x", dwWebFileCheckSum, crc32_checksum(ReadBuffer+strlen(header_html)+CRCCHECKSUMLEN, dwWebReadLen-CRCCHECKSUMLEN));
-    memset(byTmpBuff, 0, sizeof(byTmpBuff));
-    SPI_FLASH_READ(PART_WEB, 0, byTmpBuff, CRCCHECKSUMLEN - 1);
-    sscanf(byTmpBuff, "%x", &dwWebFileCheckSum);
-    dwWebFileCheckSum2 = crc32_checksum(ReadBuffer+CRCCHECKSUMLEN, dwWebReadLen-CRCCHECKSUMLEN);
-    (void)dwWebFileCheckSum2;
-    /* web file crc check */
-    if(!(dwWebFileCheckSum && dwWebFileCheckSum == dwWebFileCheckSum2))
-    {
-        os_debug("web file err cheksum:%x cal chksum:%x!\n", dwWebFileCheckSum, dwWebFileCheckSum2);
-        os_free(ReadBuffer);
+    /*
+     * 升级擦写会占着 Flash 锁，可能持续很多扇区。
+     * 这里若再读 SPI，读动作跑在 tcpip 线程上，网络会停到擦写结束。
+     * 这次请求改走片内保底页。
+     */
+    if (ota_heap_busy()) {
+        os_debug("OTA busy: skip open %s\n", name);
         return 0;
     }
-#endif
 
-    #if !(LWIP_HTTPD_DYNAMIC_HEADERS)
-    switch (gs_webBinHdr.files[byIndex].type)
-    {
-        case WEB_HTML:
-            generate_http_header(header_html, sizeof(header_html), "text/html", "identity", gs_webBinHdr.files[byIndex].size);
-            break;
-        case WEB_ICO:
-            generate_http_header(header_html, sizeof(header_html), "image/x-icon", "gzip", gs_webBinHdr.files[byIndex].size);
-            break;
-        case WEB_CSS:
-            generate_http_header(header_html, sizeof(header_html), "text/css", "gzip", gs_webBinHdr.files[byIndex].size);
-            break;
-        case WEB_JS:
-            generate_http_header(header_html, sizeof(header_html), "application/javascript", "gzip", gs_webBinHdr.files[byIndex].size);
-            break;
-        case WEB_JPG:
-            generate_http_header(header_html, sizeof(header_html), "image/jpeg", "identity", gs_webBinHdr.files[byIndex].size);
-            break;
-        case WEB_GZIP:
-            generate_http_header(header_html, sizeof(header_html), "application/javascript", "gzip", gs_webBinHdr.files[byIndex].size);
-            break;
-        default:
-            break;
+    file_size = gs_webBinHdr.files[byIndex].size;
+    if (0 == file_size || file_size > HTTPD_WEB_FILE_LEN) {
+        os_debug("bad web file size %lu for %s\n",
+                 (unsigned long)file_size, name);
+        return 0;
     }
-    dwHttpHdrLen = strlen(header_html);
-    /* http hdr */
-    memcpy(ReadBuffer, header_html, dwHttpHdrLen);
-    #endif
-    //os_debug("name: %s\r\n", name);
 
-    /**                          0     1     2     3 
-     * web falsh: [crc] [count][HDR1][HDR2][HDR3][HDR4]... [index.html][css][js][jpg] 
-     * 
-     */
-    dwWebReadLen = SPI_FLASH_READ(PART_WEB, 
-                    CRCCHECKSUMLEN + gs_webBinHdr.files[byIndex].offset, 
-                    (uint8_t *)(ReadBuffer + dwHttpHdrLen), 
-                    gs_webBinHdr.files[byIndex].size);
-
-    //PartitionRead(uint8_t index, uint32_t offset, uint8_t* data, uint32_t len, uint8_t id)
-
-    LOGT(LOG_MOD_HTTP, "read web len:%d\r\n", dwWebReadLen);
-    //os_debug("name: %s\r\n", name);
-
-    /* resp data */
-    file->data = (ReadBuffer);
-    file->len  =  gs_webBinHdr.files[byIndex].size + dwHttpHdrLen;
-    file->index = file->len;
+    file->fileIndex = byIndex;
+    file->data = NULL;
+    file->len = (int)file_size;
+    file->index = 0;
     file->pextension = NULL;
-
-    /* custom http hdr */
-    #if !(LWIP_HTTPD_DYNAMIC_HEADERS)
-    file->flags = FS_FILE_FLAGS_HEADER_INCLUDED;
-    #else
-    // When using dynamic headers, set compression flag for gzipped files
-    file->flags |= FS_FILE_FLAGS_HEADER_PERSISTENT;
-    if(gs_webFileDesc[byIndex].byIsGz)
-    {
-        // For gzipped content, set the gzip flag
+    file->flags = FS_FILE_FLAGS_HEADER_PERSISTENT;
+    if (gs_webFileDesc[byIndex].byIsGz) {
         file->flags |= FS_FILE_FLAGS_GZIP;
     }
-    #endif
     return 1;
 }
-/* added by liudayi end */
 
 
 void fs_close_custom(struct fs_file *file)
 {
-    /* The reason for using os_free instead of free is that 
-     * using free caused some resources to become corrupted, 
-     * possibly due to memory conflicts. Previously, 
-     * the lwIP heap was allocated in PSRAM, and web resources were also using malloc. 
-     * After a long time debugging, 
-     * it was finally discovered that using FreeRTOS's malloc and free APIs could resolve the issue, 
-     * as os_free and os_malloc are based on FreeRTOS's memory APIs. 
-     * Currently, most of the PSRAM has been allocated to FreeRTOS's heap.
-     * by author ldy 2025 12
-     */
-    if(file && file->data)
-    {
+    /* 窗口缓冲在 httpd 的 hs->buf，不挂在 file->data 上。 */
+    if (file && file->data) {
         os_free((void *)file->data);
     }
-
-    return;
 }
 
 
@@ -360,7 +249,42 @@ u8_t fs_canread_custom(struct fs_file *file);
 u8_t fs_wait_read_custom(struct fs_file *file, fs_wait_cb callback_fn, void *callback_arg);
 int fs_read_async_custom(struct fs_file *file, char *buffer, int count, fs_wait_cb callback_fn, void *callback_arg);
 #else /* LWIP_HTTPD_FS_ASYNC_READ */
-int fs_read_custom(struct fs_file *file, char *buffer, int count);
+/*
+ * web flash: [crc 9B][count][HDR...][file0][file1]...
+ * file->index 是已经交给 httpd 的字节数。
+ */
+int fs_read_custom(struct fs_file *file, char *buffer, int count)
+{
+    int idx;
+    int left;
+    int n;
+    uint32_t off;
+
+    if (file == NULL || buffer == NULL || count <= 0) {
+        return FS_READ_EOF;
+    }
+    idx = file->fileIndex;
+    if (idx < 0 || (uint32_t)idx >= gs_webBinHdr.file_count) {
+        return FS_READ_EOF;
+    }
+    if (file->index < 0 || file->index >= file->len) {
+        return FS_READ_EOF;
+    }
+    left = file->len - file->index;
+    if (count > left) {
+        count = left;
+    }
+    off = s_web_base + s_web_prefix + gs_webBinHdr.files[idx].offset + (uint32_t)file->index;
+    n = SPI_FLASH_READ(PART_WEB, off, (uint8_t *)buffer, (uint32_t)count);
+    if (n <= 0) {
+        return FS_READ_EOF;
+    }
+    if (n > count) {
+        n = count;
+    }
+    file->index += n;
+    return n;
+}
 #endif /* LWIP_HTTPD_FS_ASYNC_READ */
 #endif /* LWIP_HTTPD_CUSTOM_FILES */
 
@@ -369,9 +293,22 @@ err_t
 fs_open(struct fs_file *file, const char *name)
 {
   const struct fsdata_file *f;
+  char namebuf[64];
+  const char *q;
 
   if ((file == NULL) || (name == NULL)) {
     return ERR_ARG;
+  }
+  /* 静态资源允许 main.js?v=2 这类缓存版本号：查表前剥掉 ? 后面的查询串 */
+  q = strchr(name, '?');
+  if (q != NULL) {
+    size_t n = (size_t)(q - name);
+    if (n >= sizeof(namebuf)) {
+      n = sizeof(namebuf) - 1u;
+    }
+    memcpy(namebuf, name, n);
+    namebuf[n] = '\0';
+    name = namebuf;
   }
 
 #if LWIP_HTTPD_CUSTOM_FILES

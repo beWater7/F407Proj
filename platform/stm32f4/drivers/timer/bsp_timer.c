@@ -35,15 +35,16 @@ static void Tim3Delay_Decrement(void)
   */
 void TIM3_IRQHandler(void)
 {
+    if (TIM_GetITStatus(TIM3, TIM_IT_Update) != SET) {
+        return;
+    }
+    /* 先清标志，回调里若打印较久，下一次溢出不会被这次清掉 */
+    TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
+    LocalTime += 10;
+    Tim3Delay_Decrement();
 #if defined(CONFIG_APP_MULTIBUTTON)
     button_ticks();
 #endif
-    if(TIM_GetITStatus(TIM3,TIM_IT_Update)==SET) //溢出中断
-    {
-        LocalTime+=10;//10ms增量
-    }
-    Tim3Delay_Decrement();
-    TIM_ClearITPendingBit(TIM3,TIM_IT_Update);  //清除中断标志位
 }
 
 

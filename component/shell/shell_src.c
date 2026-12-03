@@ -509,6 +509,7 @@ static void shell_parse(cmd_root_t * cmdroot , struct shell_input * shellin)
 PARSE_END:
 	shellin->tail = 0;//清空当前命令行输入
 	shellin->edit = 0;
+	shellin->cmdline[0] = 0;
 	return ;
 }
 
@@ -805,21 +806,35 @@ void welcome_gets(struct shell_input * shellin,char * recv,int len)
 void cmdline_gets(struct shell_input * shellin,char * recv,int len)
 {
 	int state = 0 ;
+	int prev_cr = 0;
 
 	for (char * end = recv + len ; recv < end ; ++recv) {
 		if (0 == state) {
 			/* 普通字符计入内存;否则判断特殊功能字符 */
-			if (*recv > 0x1F && *recv < 0x7f)
+			if (*recv > 0x1F && *recv < 0x7f) {
+				prev_cr = 0;
 				shell_getchar(shellin,*recv);
+			}
 			else
 			switch (*recv) {
 			case KEYCODE_ENTER:
+			case KEYCODE_NEWLINE:
+				/* 兼容 CR、LF、CRLF：CRLF 只执行一次，避免回车重复执行上一条命令 */
+				if (*recv == KEYCODE_NEWLINE && prev_cr) {
+					prev_cr = 0;
+					break;
+				}
+				prev_cr = (*recv == KEYCODE_ENTER) ? 1 : 0;
 				if (shellin->tail){
 					//printk("\r\n");
 					shell_record(shellin);
 					shell_parse(&shellcmdroot ,shellin);
 				}
 				else{
+					/* 空回车：清掉残留命令行，防止下一次回车重复执行旧命令 */
+					shellin->tail = 0;
+					shellin->edit = 0;
+					shellin->cmdline[0] = 0;
 					printk("\r\n%s",shellin->sign);
 				}
 				break;
@@ -839,7 +854,8 @@ void cmdline_gets(struct shell_input * shellin,char * recv,int len)
 			case KEYCODE_TAB:
 				shell_tab(shellin);
 				break;
-			default: ;
+			default:
+				prev_cr = 0;
 			}
 		}
 		else 

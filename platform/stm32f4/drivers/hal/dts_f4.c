@@ -170,6 +170,18 @@ static void dts_write_slot(uint32_t addr)
 }
 
 
+/* 改绑固件内置表，并写入 SPI 主槽。内容相同则不擦。 */
+int dts_install_builtin(void)
+{
+    if (dts_load_static(dts_fallback_blob, dts_fallback_blob_len) != 0) {
+        return -1;
+    }
+    /* 主槽换成和这份固件一起编出来的表。备份槽留着，主槽有效时不会用到。 */
+    dts_write_slot(DTS_FLASH_PRIMARY);
+    return 0;
+}
+
+
 /*****************************************************
  * @fn       dts_load_default
  * @brief    默认加载: flash 主槽 → 备份槽 → 内置静态表

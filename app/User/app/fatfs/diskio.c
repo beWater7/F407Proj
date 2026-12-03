@@ -11,19 +11,9 @@
 #include "ff.h"
 #include "hal_flash.h"
 
-#if defined(CONFIG_APP_USB_HOST)
-#include "usb_conf.h"
-#include "usbh_msc_core.h"
-#include "usbh_msc_scsi.h"
-#include "usb_hcd.h"
-extern USB_OTG_CORE_HANDLE USB_OTG_Core;
-extern USBH_HOST           USB_Host;
-#endif
-
 /* ?????��?????????????? */
 #define ATA			    0     // ???SD?????
 #define SPI_FLASH		1     // ??SPI Flash
-#define USB_MSC		    2     // USB U-Disk (CONFIG_APP_USB_HOST)
 
 /*-----------------------------------------------------------------------*/
 /* ????��??                                                          */
@@ -52,15 +42,6 @@ DSTATUS disk_status (
         status = STA_NOINIT;;
       }
 			break;
-
-#if defined(CONFIG_APP_USB_HOST)
-		case USB_MSC:
-			/* USB 盘连接并枚举成功后才认为就绪 */
-			if (HCD_IsDeviceConnected(&USB_OTG_Core)) {
-				status &= ~STA_NOINIT;
-			}
-			break;
-#endif
 
 		default:
 			status = STA_NOINIT;
@@ -92,11 +73,6 @@ DSTATUS disk_initialize (
             /* ???SPI Flash��??? */
             status=disk_status(SPI_FLASH);
 			break;
-#if defined(CONFIG_APP_USB_HOST)
-		case USB_MSC:     /* USB U-Disk */
-			status = disk_status(USB_MSC);
-			break;
-#endif
 		default:
 			status = STA_NOINIT;
 	}
@@ -131,22 +107,6 @@ DRESULT disk_read (
       hal_spi_flash_read(sector <<12, buff,  count<<12);
       status = RES_OK;
 		break;
-    
-#if defined(CONFIG_APP_USB_HOST)
-	case USB_MSC:      /* USB U-Disk */
-	{
-		BYTE xfer_status = USBH_MSC_OK;
-		do {
-			xfer_status = USBH_MSC_Read10(&USB_OTG_Core, buff, sector, 512 * count);
-			USBH_MSC_HandleBOTXfer(&USB_OTG_Core, &USB_Host);
-			if (!HCD_IsDeviceConnected(&USB_OTG_Core)) {
-				return RES_ERROR;
-			}
-		} while (xfer_status == USBH_MSC_BUSY);
-		status = (xfer_status == USBH_MSC_OK) ? RES_OK : RES_ERROR;
-		break;
-	}
-#endif
 
 		default:
 			status = RES_PARERR;
@@ -190,22 +150,6 @@ DRESULT disk_write (
         status = RES_OK;
         break;
 
-#if defined(CONFIG_APP_USB_HOST)
-	case USB_MSC:      /* USB U-Disk */
-	{
-		BYTE xfer_status = USBH_MSC_OK;
-		do {
-			xfer_status = USBH_MSC_Write10(&USB_OTG_Core, (BYTE *)buff, sector, 512 * count);
-			USBH_MSC_HandleBOTXfer(&USB_OTG_Core, &USB_Host);
-			if (!HCD_IsDeviceConnected(&USB_OTG_Core)) {
-				return RES_ERROR;
-			}
-		} while (xfer_status == USBH_MSC_BUSY);
-		status = (xfer_status == USBH_MSC_OK) ? RES_OK : RES_ERROR;
-		break;
-	}
-#endif
-
 		default:
 			status = RES_PARERR;
 	}
@@ -248,30 +192,6 @@ DRESULT disk_ioctl (
       status = RES_OK;
 		break;
 
-#if defined(CONFIG_APP_USB_HOST)
-	case USB_MSC:      /* USB U-Disk */
-		switch (cmd) {
-		case CTRL_SYNC:
-			status = RES_OK;
-			break;
-		case GET_SECTOR_COUNT:
-			*(DWORD *)buff = (DWORD)USBH_MSC_Param.MSCapacity;
-			status = RES_OK;
-			break;
-		case GET_SECTOR_SIZE:
-			*(WORD *)buff = 512;
-			status = RES_OK;
-			break;
-		case GET_BLOCK_SIZE:
-			*(DWORD *)buff = 512;
-			status = RES_OK;
-			break;
-		default:
-			status = RES_PARERR;
-		}
-		break;
-#endif
-    
 		default:
 			status = RES_PARERR;
 	}

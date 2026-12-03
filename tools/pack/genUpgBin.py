@@ -51,8 +51,6 @@ WEB_RESOURCES = [
     ("main.js", ["main.js.gz", "main.js"], WEB_JS),
     ("moment.min.js", ["moment.min.js.gz", "moment.min.js"], WEB_JS),
     ("style.css", ["style.css.gz", "style.css"], WEB_CSS),
-    ("tailwindcss_3_4_17.js",
-     ["tailwindcss_3_4_17.js.gz", "tailwindcss_3_4_17.js"], WEB_JS),
     ("esp8266.jpg", ["esp8266.jpg"], WEB_JPG),
 ]
 

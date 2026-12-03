@@ -16,6 +16,8 @@ int net_set_ip(const net_ipv4_t *ip, const net_ipv4_t *mask, const net_ipv4_t *g
 int net_get_mac(uint8_t mac[6]);
 int net_is_up(void);
 int net_is_link_up(void);
+/* 累计收发字节数（ETH） */
+int net_get_stats(uint32_t *rx_bytes, uint32_t *tx_bytes);
 int net_parse_ipv4(const char *text, net_ipv4_t *out);
 void net_ipv4_to_str(const net_ipv4_t *ip, char *buf, size_t len);
 

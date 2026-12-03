@@ -15,6 +15,8 @@ build/
 *.out
 *.bin
 demos/lcd/include/weather_secrets.h
+platform/boards/f407zg/app_slot_cfg.h
+platform/boards/f407zg/link_app_gen.ld
 
 # Firmware packages are generated (see below).
 

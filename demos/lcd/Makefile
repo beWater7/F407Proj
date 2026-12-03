@@ -3,7 +3,7 @@
 #   make -C demos/lcd            -> build/lcd_demo.bin
 #   顶层: make demo-lcd          -> dist/lcd_demo.bin
 #
-# 这是独立固件，直接烧到内部 Flash APP1（0x08008000, 256KB），
+# 这是独立固件，直接烧到内部 Flash APP1（0x08008000, 352KB），
 # 会顶替产品固件；恢复产品版重烧 dist/upg.bin。
 #
 # 与产品固件的关系：共用 platform/ 驱动和 app/User/app 里的通用运行层，
@@ -47,7 +47,8 @@ CFLAGS = -Wall -Os -ffunction-sections -fdata-sections \
          -Wno-incompatible-pointer-types -Wno-int-conversion
 
 LDFLAGS = -T $(PLATFORM)/boards/$(BOARD)/link_app1.ld \
-          -Wl,--gc-sections -Wl,-Map=$(BUILD_DIR)/$(PROJECT).map \
+          -Wl,--gc-sections -Wl,-L,$(PLATFORM)/boards/$(BOARD) \
+          -Wl,-Map=$(BUILD_DIR)/$(PROJECT).map \
           -Wl,--print-memory-usage --specs=nano.specs -lm
 
 ifeq ($(V),1)

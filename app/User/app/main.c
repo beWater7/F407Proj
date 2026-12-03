@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "hal_board.h"
 #include "hal_led.h"
 #include "hal_key.h"
@@ -19,8 +20,10 @@
 //#include "Protothreads/pt.h"
 #include "shell.h"
 #include "shell_func.h"
+#include "web_term.h"
 #include "rx_data_queue.h"
 #include "flash_manage.h"
+#include "reset_reason.h"
 #include "os_debug.h"
 #include "os_log.h"
 //#include "lwip/ping.h"
@@ -40,9 +43,6 @@
 #if defined(CONFIG_APP_ESP8266)
 #include "drv_esp8266.h"
 #endif
-#if defined(CONFIG_APP_USB_HOST)
-#include "usb_host.h"
-#endif
 #include "crc.h"
 #include "httpd.h"
 #include "dts.h"
@@ -52,7 +52,9 @@
 #include "lwip/tcpip.h"
 #include "netconf.h"
 #include "sntp_api.h"
+#include "weather.h"
 #include "os_task.h"
+#include "sysmon.h"
 #include "upgrade.h"
 #include "malloc.h"
 
@@ -266,6 +268,10 @@ void partition_info_show(void)
                 CUSTOM_ASSERT(NULL == gstFlashManage[i].pStorageCtrl, return);
                 part = &(gstFlashManage[i].pStorageCtrl->pPartInfo[j]);
                 CUSTOM_ASSERT(NULL == part, return);
+                /* log 分区由日志模块自己记账，管理头的 used_size 不参与 */
+                if (part->name && strcmp(part->name, "log") == 0) {
+                    part->size_used = log_used_size();
+                }
                 __os_printf("%-8s   addr:0x%08lx  size:0x%-8lx  size_used:%-6lu\n", part->name,    \
                     (unsigned long)part->start_addr, (unsigned long)part->size, (unsigned long)part->size_used);
 
@@ -284,7 +290,9 @@ static void shell_task(void *arg)
     FOREVER {
         rx_data = cbRead((QueueBuffer *)&rx_queue);
         if (rx_data != NULL && rx_data->head != NULL && rx_data->len > 0) {
+            webterm_shell_enter();
             shell_input(&shellx, (char *)rx_data->head, (int)rx_data->len);
+            webterm_shell_leave();
             rx_data->len = 0;
             cbReadFinish((QueueBuffer *)&rx_queue);
         } else {
@@ -435,6 +443,9 @@ static void sysInfo_task(void *arg)
   */
 
 
+/* 只被 HardFault_Handler 的汇编引用。LTO 看不见汇编字符串里的名字，
+ * 会把这个函数收成没有类型的符号，链接报 Unknown destination type。 */
+__attribute__((used, externally_visible, noinline, noclone))
 void hard_fault_handler_c(uint32_t *stack)
 {
     uint32_t r0  = stack[0];
@@ -502,6 +513,11 @@ void hard_fault_handler_c(uint32_t *stack)
         printf("Current Task: %s\n", os_task_name(current_task));
     }
 
+    /* 故障上下文里不写 SPI：RTC 备份寄存器留标记，下次启动落异常日志 */
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR, ENABLE);
+    PWR_BackupAccessCmd(ENABLE);
+    RTC_WriteBackupRegister(RTC_BKP_DR5, 0x48460001u); /* "HF" */
+
     /* IWDG 会在 ~8s 后兜底复位；这里主动复位以缩短停机时间 */
     printf("HardFault: rebooting in 3s...\n");
     {
@@ -530,13 +546,17 @@ void hard_fault_handler_c(uint32_t *stack)
 /* ==================== reset reason ==================== */
 /* boot/loader already read+cleared RCC_CSR, so this normally prints "none":
  * it proves no reset happened between loader handing over and app start.
- * FLASH_OPTCR bit0 = IWDG mode: 1 = software (armed by hal_board_init below),
- * 0 = hardware (armed at power-on and cannot be disabled, so a hung loader or
- * a boot stage without a watchdog feeder also gets reset). */
+ * FLASH_OPTCR bit5 (WDG_SW) = IWDG mode: 1 = software (armed by hal_board_init
+ * below), 0 = hardware (armed at power-on and cannot be disabled, so a hung
+ * loader or a boot stage without a watchdog feeder also gets reset).
+ * 注意 bit0 是 OPTLOCK（选项字节锁，正常启动后恒为 1），不能拿来判断模式。 */
 static void app_report_reset_reason(void)
 {
     uint32_t csr = RCC->CSR;
-    uint32_t iwdg_sw = FLASH->OPTCR & 0x1u;
+    uint32_t iwdg_sw = (FLASH->OPTCR & FLASH_OPTCR_WDG_SW) ? 1u : 0u;
+    reset_record_t rec;
+    char s_last[32];
+    char s_prev[32];
 
     LOGR(LOG_MOD_SYS, "RST:%s%s%s%s%s%s%s%s | IWDG=%s\r\n",
          (csr & RCC_CSR_LPWRRSTF) ? " LPWR" : "",
@@ -546,10 +566,64 @@ static void app_report_reset_reason(void)
          (csr & RCC_CSR_PORRSTF)  ? " POR"  : "",
          (csr & RCC_CSR_PADRSTF)  ? " NRST" : "",
          (csr & RCC_CSR_BORRSTF)  ? " BOR"  : "",
-         ((csr & 0xFE000000u) == 0u) ? " none" : "",
+         ((csr & RESET_FLAG_MASK) == 0u) ? " none" : "",
          iwdg_sw ? "SW" : "HW");
 
+    /* boot 存在 RTC 备份寄存器里的历史，跨复位/（VBAT 有电时）跨掉电 */
+    reset_record_read(&rec);
+    if (rec.valid) {
+        reset_reason_str(rec.last_csr, s_last, sizeof(s_last));
+        reset_reason_str(rec.prev_csr, s_prev, sizeof(s_prev));
+        LOGR(LOG_MOD_SYS, "hist: prev=RST %s | before=RST %s | boots=%lu\r\n",
+             s_last, s_prev, (unsigned long)rec.boot_count);
+    } else {
+        LOGR(LOG_MOD_SYS, "hist: empty (VBAT lost or first boot)\r\n");
+    }
+
     RCC->CSR |= RCC_CSR_RMVF;   /* clear so the next reset is unambiguous */
+}
+
+/* log_init 在 xplat_run 的 DEVICE 级才跑（晚于 network MIDWARE），所以
+ * 复位原因/故障标记的落盘日志必须放到 xplat_run 之后。 */
+static void app_log_boot_events(void)
+{
+    reset_record_t rec;
+    uint32_t csr;
+    char rst[32];
+
+    reset_record_read(&rec);
+    csr = rec.valid ? rec.last_csr : 0u;
+    reset_reason_str(csr, rst, sizeof(rst));
+    log_event(LOG_TYPE_EVENT, LOG_MOD_SYS, "reset:%s", rst);
+    if (csr & RCC_CSR_WDGRSTF) {
+        log_event(LOG_TYPE_EXC, LOG_MOD_SYS, "IWDG reset");
+    }
+
+    /* HardFault / 栈溢出标记（故障上下文只写 RTC 备份寄存器） */
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR, ENABLE);
+    PWR_BackupAccessCmd(ENABLE);
+    if (RTC_ReadBackupRegister(RTC_BKP_DR5) == 0x48460001u) {
+        RTC_WriteBackupRegister(RTC_BKP_DR5, 0u);
+        log_event(LOG_TYPE_EXC, LOG_MOD_SYS, "HardFault before reboot");
+    }
+    if (RTC_ReadBackupRegister(RTC_BKP_DR6) == 0x534F0001u) {
+        RTC_WriteBackupRegister(RTC_BKP_DR6, 0u);
+        log_event(LOG_TYPE_EXC, LOG_MOD_SYS, "stack overflow before reboot");
+    }
+
+    /* 网口初始状态（network_init 在 MIDWARE，早于 log_init，事件会丢，
+     * 这里在 log_init 之后补一条当前状态） */
+    if (netif_is_link_up(&gnetif)) {
+        log_event(LOG_TYPE_EVENT, LOG_MOD_NET, "link up");
+    } else {
+        log_event(LOG_TYPE_EXC, LOG_MOD_NET, "link down");
+    }
+    if (gnetif.ip_addr.addr != 0u) {
+        log_event(LOG_TYPE_EVENT, LOG_MOD_NET, "IP %s",
+                  ipaddr_ntoa(&gnetif.ip_addr));
+    }
+
+    log_event(LOG_TYPE_EVENT, LOG_MOD_SYS, "APP init success");
 }
 
 void board_init(void)
@@ -627,12 +701,21 @@ static void main_task_entry(void *arg)
 #endif
 }
 
+#if !(defined(__CC_ARM) || defined(__ARMCC_VERSION))
+/* APP 的 printf 缓冲放内部 SRAM：本板 PSRAM 数据通路异常，newlib 默认把
+ * stdout 缓冲 malloc 到 PSRAM，printf 输出会花（os_printf 已用 SRAM 缓冲）。 */
+static char s_app_stdout_buf[256];
+#endif
+
 #if defined(__CC_ARM) || defined(__ARMCC_VERSION)
 int $Sub$$main(void)
 #else
 int main(void)
 #endif
 {
+#if !(defined(__CC_ARM) || defined(__ARMCC_VERSION))
+    setvbuf(stdout, s_app_stdout_buf, _IOLBF, sizeof(s_app_stdout_buf));
+#endif
     board_init();
     hal_cpu_irq_enable();
 
@@ -640,7 +723,6 @@ int main(void)
         printf("create main task fail!\r\n");
         while (1) { }
     }
-
     os_scheduler_start();
     os_debug("vTaskStartScheduler returned!\r\n");
     while (1) {
@@ -790,7 +872,9 @@ static void esp8266_recv_task(void* parameter)
      * 不能在 ESP8266_Init() 里同步 JoinAP，会长时间占住 app_main。 */
     FOREVER
     {
+        ESP8266_Housekeeping();
         ESP8266_ProcessPendingWifiReconfig();
+        ESP8266_ProcessPendingWifiScan();
         /* 先排空接收帧（含上一次请求的 +IPD），再决定是否发起新一轮天气请求 */
         ESP8266_CheckRecvDataTest();
         ESP8266_WeatherPoll();
@@ -838,59 +922,71 @@ uint8_t read_button_gpio(uint8_t button_id)
     }
 }
 
-// Callback functions for button 1
+void btn1_press_down_handler(Button* btn)
+{
+    (void)btn;
+    printf("KEY1 down\r\n");
+}
+
 void btn1_single_click_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("🔘 Button 1: Single Click\n");
+    (void)btn;
+    printf("KEY1 click\r\n");
 }
 
 void btn1_double_click_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("🔘🔘 Button 1: Double Click\n");
+    (void)btn;
+    printf("KEY1 double\r\n");
 }
 
 void btn1_long_press_start_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("⏹️ Button 1: Long Press Start\n");
+    (void)btn;
+    printf("KEY1 long\r\n");
 }
 
 void btn1_long_press_hold_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("⏸️ Button 1: Long Press Hold...\n");
+    /* 按住期间每一拍都会进来。10ms 打一行会把 TIM3 中断堵死。 */
+    static uint8_t n;
+
+    (void)btn;
+    if (++n < 50) {
+        return;
+    }
+    n = 0;
+    printf("KEY1 hold\r\n");
 }
 
 void btn1_press_repeat_handler(Button* btn)
 {
-    printf("🔄 Button 1: Press Repeat (count: %d)\n", button_get_repeat_count(btn));
+    printf("KEY1 repeat %d\r\n", button_get_repeat_count(btn));
 }
 
 // Callback functions for button 2
 void btn2_single_click_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("🔵 Button 2: Single Click\n");
+    (void)btn;
+    printf("KEY2 click\r\n");
 }
 
 void btn2_double_click_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("🔵🔵 Button 2: Double Click\n");
+    (void)btn;
+    printf("KEY2 double\r\n");
 }
 
 void btn2_press_down_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("⬇️ Button 2: Press Down\n");
+    (void)btn;
+    printf("KEY2 down\r\n");
 }
 
 void btn2_press_up_handler(Button* btn)
 {
-    (void)btn;  // suppress unused parameter warning
-    printf("⬆️ Button 2: Press Up\n");
+    (void)btn;
+    printf("KEY2 up\r\n");
 }
 
 // Initialize buttons
@@ -898,8 +994,8 @@ void buttons_init(void)
 {
     // Initialize button 1 (active high for simulation)
     button_init(&btn1, read_button_gpio, 1, 1);
-    
-    // Attach event handlers for button 1
+
+    button_attach(&btn1, BTN_PRESS_DOWN, btn1_press_down_handler);
     button_attach(&btn1, BTN_SINGLE_CLICK, btn1_single_click_handler);
     button_attach(&btn1, BTN_DOUBLE_CLICK, btn1_double_click_handler);
     button_attach(&btn1, BTN_LONG_PRESS_START, btn1_long_press_start_handler);
@@ -932,9 +1028,12 @@ static int app_main(void)
     uint32_t vtor = hal_cpu_get_vtor();
     uint32_t slot;
 
+#if APP_DUAL_SLOT
     if (vtor == APP2_ADDRESS) {
         slot = 2;
-    } else if (vtor == APP1_ADDRESS) {
+    } else
+#endif
+    if (vtor == APP1_ADDRESS) {
         slot = 1;
     } else {
         slot = 0; /* 未知 */
@@ -948,7 +1047,8 @@ static int app_main(void)
     //sys_thread_new("sysInfo_task", sysInfo_task, NULL, 128, TASK_PRIORITY_NORMAL);
 
 
-    writeLog("APP init success\r\n");
+    app_log_boot_events();
+    sysmon_start();
     {
         os_task_handle h;
         h = os_task_spawn("network_task", Network_task, NULL, 256, TASK_PRIORITY_NORMAL);
@@ -956,8 +1056,8 @@ static int app_main(void)
     }
 
 #if defined(CONFIG_APP_MULTIBUTTON)
+    /* 节拍在 TIM3 中断里走，不再另开任务。key_event_task 属于未合入的 key_sm。 */
     buttons_init();
-    sys_thread_new("key_event", key_event_task, NULL, 128, TASK_PRIORITY_NORMAL);
 #endif
 
     // sysInfo 任务暂不启用
@@ -985,7 +1085,9 @@ static int app_main(void)
 #if 1 /* 串口 shell：从 rx_queue 取数交给 shell_input */
     {
         os_task_handle h;
-        h = os_task_spawn("shell_task", shell_task, NULL, 384, TASK_PRIORITY_NORMAL);
+        /* 先建环形缓冲和互斥，串口任务和网页任务才能一起喂 shell */
+        webterm_start();
+        h = os_task_spawn("shell_task", shell_task, NULL, 512, TASK_PRIORITY_NORMAL);
         ota_register_background_task(h);
     }
 #endif
@@ -998,10 +1100,9 @@ static int app_main(void)
     os_task_spawn("esp8266_recv", esp8266_recv_task, NULL, 1024, TASK_PRIORITY_NORMAL);
 #endif
 
-#if defined(CONFIG_APP_USB_HOST)
-	usb_host_init();
-    os_task_spawn("usb_host", usb_host_task, NULL, 1024, TASK_PRIORITY_NORMAL);
-#endif
+    /* 天气/时间：ETH 优先，WiFi 兜底 */
+    weather_start();
+
     // SPI_FLASH_ERASE_ALL(PART_WEB);
 
     // os_sleep(5);

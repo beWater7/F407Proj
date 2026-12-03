@@ -45,11 +45,11 @@ typedef struct {
 } ota_flag_t;
 
 /*
- * pyocd / flash.sh 写在内部 PART_RES（0x080A0000）的一次性覆盖标记。
+ * pyocd / flash.sh 写在内部 PART_RES（扇区 1，0x08004000）的一次性覆盖标记。
  * SPI 里的 pending OTA 调试器碰不到；直烧 APP 后写此标记，Boot 取消 SPI 搬运。
  */
 #define OTA_HOST_FLASH_MAGIC   (0x534C4648u) /* "HFLS" */
-#define OTA_HOST_FLASH_ADDR    (0x080A0000u)
+#define OTA_HOST_FLASH_ADDR    (0x08004000u) /* 与 flash_map.h PART_RES_BASE 一致 */
 
 typedef struct {
     uint32_t magic; /* OTA_HOST_FLASH_MAGIC */

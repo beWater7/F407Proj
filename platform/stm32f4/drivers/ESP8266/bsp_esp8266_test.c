@@ -3,6 +3,7 @@
 #include "core_delay.h"
 #include <stdio.h>  
 #include <string.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include "cJSON.h"
 #include "os_mutex.h"
@@ -13,6 +14,7 @@
 #include "bsp_usart.h"
 #include "safe_utils.h"
 #include "sntp_api.h"
+#include "weather.h"
 /* beep 板级驱动未合入时用空宏占位（用法为 BEEP_ON; / BEEP_OFF;） */
 #ifndef BEEP_ON
 #define BEEP_ON
@@ -30,6 +32,10 @@
 #endif
 
 #define ESP_JSON_LEN  1024
+
+/* 定义在 bsp_esp8266.c；这里不 include drv_esp8266.h，避免与 bsp 头里的枚举重复 */
+void ESP8266_SetIpConfigRaw(unsigned char dhcp, const char *ip, const char *gw,
+                            const char *mask, const char *dns);
 // 定义一个类型，代表接收函数指针和相关参数的回调类型
 typedef bool (*FuncPtr)(void);  // 返回bool类型，表示是否成功的函数指针类型
 
@@ -79,6 +85,12 @@ static volatile uint32_t gs_weather_fail_count;
 /* 跨帧 JSON 累积：Open-Meteo 响应可能被 IDLE 拆成多帧，拼齐后再解析 */
 static char     gs_json_accum[ESP_JSON_LEN];
 static uint16_t gs_json_accum_len;
+
+void ESP8266_WeatherKick(void)
+{
+    gs_weather_next_poll_ms = 0;
+    gs_weather_retry_cnt = 0;
+}
 
 void ESP8266_WeatherStats(uint32_t *ok, uint32_t *fail, uint32_t *last_ok_ms)
 {
@@ -133,34 +145,388 @@ void ESP8266_WifiStatus(void)
     os_printf("      psk  =%s\r\n", (psk && psk[0]) ? psk : "(empty)");
 }
 
-void ESP8266_WifiScan(void)
+/* 网页只要信号最好的若干个。AT 应答在 1KB 接收缓冲里，多了后面的会被中断丢掉。 */
+#define WIFI_SCAN_KEEP  8
+
+static volatile uint8_t s_scan_req;
+static const char *s_scan_state = "idle";
+static char s_scan_err[40];
+static esp8266_ap_t s_scan_aps[WIFI_SCAN_KEEP];
+static unsigned s_scan_n;
+static int s_radio_ready;
+
+static void scan_publish(const char *state, const char *err,
+                         const esp8266_ap_t *aps, unsigned n)
 {
     esp8266_mutex_ensure();
-    os_printf("wifi scan: power up ESP8266, AT+CWLAP...\r\n");
+    os_mutex_lock(gs_esp8266Data_mutex);
+    s_scan_state = state ? state : "idle";
+    s_scan_err[0] = '\0';
+    if (err) {
+        strncpy(s_scan_err, err, sizeof(s_scan_err) - 1U);
+        s_scan_err[sizeof(s_scan_err) - 1U] = '\0';
+    }
+    if (aps) {
+        if (n > WIFI_SCAN_KEEP) {
+            n = WIFI_SCAN_KEEP;
+        }
+        if (n) {
+            memcpy(s_scan_aps, aps, n * sizeof(s_scan_aps[0]));
+        }
+        s_scan_n = n;
+    }
+    os_mutex_unlock(gs_esp8266Data_mutex);
+}
+
+void ESP8266_RequestWifiScan(void)
+{
+    esp8266_mutex_ensure();
+    os_mutex_lock(gs_esp8266Data_mutex);
+    if (s_scan_state && strcmp(s_scan_state, "busy") == 0) {
+        os_mutex_unlock(gs_esp8266Data_mutex);
+        return;
+    }
+    s_scan_err[0] = '\0';
+    s_scan_state = "busy";
+    s_scan_req = 1;
+    os_mutex_unlock(gs_esp8266Data_mutex);
+}
+
+const char *ESP8266_WifiScanStateStr(void)
+{
+    const char *s = "idle";
+
+    if (!gs_esp8266Data_mutex) {
+        return s;
+    }
+    os_mutex_lock(gs_esp8266Data_mutex);
+    if (s_scan_state) {
+        s = s_scan_state;
+    }
+    os_mutex_unlock(gs_esp8266Data_mutex);
+    return s;
+}
+
+unsigned ESP8266_WifiScanCopy(esp8266_ap_t *out, unsigned max, char *err, unsigned err_len)
+{
+    unsigned n = 0;
+
+    if (!gs_esp8266Data_mutex) {
+        if (err && err_len) {
+            err[0] = '\0';
+        }
+        return 0;
+    }
+    os_mutex_lock(gs_esp8266Data_mutex);
+    n = s_scan_n;
+    if (n > max) {
+        n = max;
+    }
+    if (out && n) {
+        memcpy(out, s_scan_aps, n * sizeof(out[0]));
+    }
+    if (err && err_len) {
+        strncpy(err, s_scan_err, err_len - 1U);
+        err[err_len - 1U] = '\0';
+    }
+    os_mutex_unlock(gs_esp8266Data_mutex);
+    return n;
+}
+
+static void ap_keep(esp8266_ap_t *tab, unsigned *n, const esp8266_ap_t *ap)
+{
+    unsigned i;
+    unsigned slot;
+
+    for (i = 0; i < *n; i++) {
+        if (strcmp(tab[i].ssid, ap->ssid) == 0) {
+            if (ap->rssi > tab[i].rssi) {
+                tab[i] = *ap;
+            }
+            return;
+        }
+    }
+    if (*n < WIFI_SCAN_KEEP) {
+        tab[(*n)++] = *ap;
+        return;
+    }
+    slot = 0;
+    for (i = 1; i < *n; i++) {
+        if (tab[i].rssi < tab[slot].rssi) {
+            slot = i;
+        }
+    }
+    if (ap->rssi > tab[slot].rssi) {
+        tab[slot] = *ap;
+    }
+}
+
+static void ap_sort(esp8266_ap_t *tab, unsigned n)
+{
+    unsigned i, j;
+
+    for (i = 0; i + 1U < n; i++) {
+        for (j = i + 1U; j < n; j++) {
+            if (tab[j].rssi > tab[i].rssi) {
+                esp8266_ap_t tmp = tab[i];
+                tab[i] = tab[j];
+                tab[j] = tmp;
+            }
+        }
+    }
+}
+
+/* +CWLAP:(ecn,"ssid",rssi,"mac",channel,...) */
+static int parse_cwlap(const char *line, esp8266_ap_t *ap)
+{
+    const char *p;
+    char *end;
+    unsigned n = 0;
+    long ecn, rssi, ch;
+
+    p = strstr(line, "+CWLAP:");
+    if (!p) {
+        return 0;
+    }
+    p += 7;
+    while (*p == ' ' || *p == '(') {
+        p++;
+    }
+    ecn = strtol(p, &end, 10);
+    if (end == p || *end != ',') {
+        return 0;
+    }
+    p = end + 1;
+    if (*p != '"') {
+        return 0;
+    }
+    p++;
+    memset(ap, 0, sizeof(*ap));
+    while (*p && n < ESP8266_SSID_MAX) {
+        if (*p == '\\' && p[1]) {
+            ap->ssid[n++] = p[1];
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            break;
+        }
+        ap->ssid[n++] = *p++;
+    }
+    ap->ssid[n] = '\0';
+    if (*p != '"') {
+        return 0;
+    }
+    p++;
+    if (*p != ',') {
+        return 0;
+    }
+    p++;
+    rssi = strtol(p, &end, 10);
+    if (end == p) {
+        return 0;
+    }
+    p = end;
+    if (*p != ',') {
+        return 0;
+    }
+    p++;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') {
+            p++;
+        }
+        if (*p == '"') {
+            p++;
+        }
+    }
+    if (*p != ',') {
+        return 0;
+    }
+    p++;
+    ch = strtol(p, &end, 10);
+    ap->ecn = (uint8_t)ecn;
+    ap->rssi = (int8_t)rssi;
+    ap->channel = (end == p) ? 0 : (uint8_t)ch;
+    return 1;
+}
+
+/* 关掉 USART 中断再搬接收缓冲，避免和 RX 中断同时改长度。 */
+static unsigned rx_take(char *dst, unsigned cap)
+{
+    unsigned n;
+
+    NVIC_DisableIRQ(macESP8266_USART_IRQ);
+    n = strEsp8266_Fram_Record.InfBit.FramLength;
+    if (n >= RX_BUF_MAX_LEN) {
+        n = RX_BUF_MAX_LEN - 1U;
+    }
+    if (n > cap) {
+        n = cap;
+    }
+    if (n) {
+        memcpy(dst, strEsp8266_Fram_Record.Data_RX_BUF, n);
+    }
+    strEsp8266_Fram_Record.InfBit.FramLength = 0;
+    NVIC_EnableIRQ(macESP8266_USART_IRQ);
+    return n;
+}
+
+static void rx_put_back(const char *tail, unsigned n)
+{
+    unsigned have;
+
+    if (!tail || !n) {
+        return;
+    }
+    NVIC_DisableIRQ(macESP8266_USART_IRQ);
+    have = strEsp8266_Fram_Record.InfBit.FramLength;
+    if (have + n < RX_BUF_MAX_LEN - 1U) {
+        memmove(strEsp8266_Fram_Record.Data_RX_BUF + n,
+                strEsp8266_Fram_Record.Data_RX_BUF, have);
+        memcpy(strEsp8266_Fram_Record.Data_RX_BUF, tail, n);
+        strEsp8266_Fram_Record.InfBit.FramLength = (uint16_t)(have + n);
+    }
+    NVIC_EnableIRQ(macESP8266_USART_IRQ);
+}
+
+static int radio_prepare(void)
+{
     macESP8266_CH_ENABLE();
     ESP8266_USART_RxIrqCtrl(1);
-    os_sleep_ms(2000);
-    (void)ESP8266_Cmd("AT", "OK", NULL, 1000);
+    if (s_radio_ready) {
+        return 0;
+    }
+    os_sleep_ms(300);
+    if (!ESP8266_Cmd("AT", "OK", NULL, 800)) {
+        os_sleep_ms(1200);
+        if (!ESP8266_Cmd("AT", "OK", NULL, 1000)) {
+            return -1;
+        }
+    }
     (void)ESP8266_Cmd("AT+CWMODE=1", "OK", "no change", 2000);
-    os_mutex_lock(gs_esp8266Data_mutex, OS_WAIT_FOREVER);
-    (void)ESP8266_Cmd("AT+CWLAP", "OK", NULL, 8000);
-    os_mutex_unlock(gs_esp8266Data_mutex);
-    os_printf("wifi scan done\r\n");
+    s_radio_ready = 1;
+    return 0;
+}
+
+static int esp8266_scan_run(void)
+{
+    esp8266_ap_t found[WIFI_SCAN_KEEP];
+    unsigned found_n = 0;
+    int saw_ok = 0;
+    int round;
+    char snap[RX_BUF_MAX_LEN];
+
+    if (radio_prepare() != 0) {
+        scan_publish("fail", "no AT", NULL, 0);
+        return -1;
+    }
+
+    (void)rx_take(snap, sizeof(snap));
+    esp8266_send_raw("AT+CWLAP\r\n", 10);
+
+    for (round = 0; round < 160 && !saw_ok; round++) {
+        unsigned n;
+        unsigned i;
+        unsigned start = 0;
+
+        os_sleep_ms(50);
+        n = rx_take(snap, sizeof(snap));
+        for (i = 0; i < n; i++) {
+            unsigned len;
+            char line[180];
+            esp8266_ap_t ap;
+
+            if (snap[i] != '\n') {
+                continue;
+            }
+            len = i - start;
+            if (len && snap[start + len - 1U] == '\r') {
+                len--;
+            }
+            if (len >= sizeof(line)) {
+                len = sizeof(line) - 1U;
+            }
+            memcpy(line, snap + start, len);
+            line[len] = '\0';
+            start = i + 1U;
+            if (strcmp(line, "OK") == 0) {
+                saw_ok = 1;
+            } else if (parse_cwlap(line, &ap)) {
+                ap_keep(found, &found_n, &ap);
+            }
+        }
+        if (start < n && n < (RX_BUF_MAX_LEN - 1U)) {
+            rx_put_back(snap + start, n - start);
+        }
+    }
+
+    ap_sort(found, found_n);
+    if (!saw_ok && found_n == 0) {
+        scan_publish("fail", "timeout", found, 0);
+        return -1;
+    }
+    scan_publish("ok", "", found, found_n);
+    os_printf("wifi scan: %u ap\r\n", found_n);
+    return 0;
+}
+
+void ESP8266_ProcessPendingWifiScan(void)
+{
+    wifi_apply_state_t st;
+
+    if (!s_scan_req) {
+        return;
+    }
+    st = ESP8266_WifiApplyState();
+    if (st == WIFI_APPLY_PENDING || st == WIFI_APPLY_CONNECTING) {
+        return;
+    }
+    s_scan_req = 0;
+    (void)esp8266_scan_run();
+}
+
+void ESP8266_WifiScan(void)
+{
+    unsigned i;
+    unsigned n;
+    int wait;
+    esp8266_ap_t aps[WIFI_SCAN_KEEP];
+    static const char *auth[] = { "开放", "WEP", "WPA", "WPA2", "WPA/WPA2" };
+
+    os_printf("wifi scan: queued\r\n");
+    ESP8266_RequestWifiScan();
+    for (wait = 0; wait < 200; wait++) {
+        const char *st = ESP8266_WifiScanStateStr();
+        if (st && strcmp(st, "busy") != 0 && !s_scan_req) {
+            break;
+        }
+        os_sleep_ms(100);
+    }
+    n = ESP8266_WifiScanCopy(aps, WIFI_SCAN_KEEP, NULL, 0);
+    for (i = 0; i < n; i++) {
+        const char *a = (aps[i].ecn < 5U) ? auth[aps[i].ecn] : "?";
+        os_printf("  %s  %d dBm  %s  ch %u\r\n",
+                  aps[i].ssid[0] ? aps[i].ssid : "(hidden)",
+                  (int)aps[i].rssi, a, (unsigned)aps[i].channel);
+    }
+    os_printf("wifi scan: %s (%u)\r\n", ESP8266_WifiScanStateStr(), n);
 }
 
 void getWeather(char *data, uint8 len)
 {
-    CUSTOM_ASSERT(!data, return);
-    CUSTOM_ASSERT(!len, return);
-
-    memcpy_s(data, len, gs_weather, strlen(gs_weather));
-    return;
+    if (!data || !len) {
+        return;
+    }
+    weather_get(data, len, NULL, NULL, NULL);
 }
 
 
 int getTemperature(void)
 {
-    return gs_dwTemperature;
+    int t = 0;
+    weather_get(NULL, 0, &t, NULL, NULL);
+    return t;
 }
 
 
@@ -509,13 +875,7 @@ static const char *weather_code_text(int code)
 
 void ESP8266_cmd(char * cmd)
 {
-    cJSON *root = NULL;
-    cJSON *now = NULL;
-    cJSON *temp = NULL;
-    cJSON *code = NULL;
-    cJSON *time = NULL;
     char *pJson = NULL;
-    char uptime[24] = {0};
     const char *acc;
 
     pJson = (char *)os_malloc(ESP_JSON_LEN);
@@ -556,49 +916,9 @@ void ESP8266_cmd(char * cmd)
     }
     gs_json_accum_len = 0;
 
-    root = cJSON_Parse(pJson);
-    CUSTOM_ASSERT(!root, goto end);
-
-    /* Open-Meteo: {"current_weather":{"temperature":26.2,"weathercode":3,"time":"2026-08-21T14:45"}} */
-    now = cJSON_GetObjectItem(root, "current_weather");
-    CUSTOM_ASSERT(!now, goto end);
-
-    // 解析温度(temperature)
-    temp = cJSON_GetObjectItem(now, "temperature");
-    if (temp && cJSON_IsNumber(temp)) {
-        gs_dwTemperature = (int)temp->valuedouble;
-    }
-
-    // 解析天气(weathercode -> WMO 编码)
-    code = cJSON_GetObjectItem(now, "weathercode");
-    if (code) {
-        const char *text = weather_code_text(code->valueint);
-        memcpy_s(gs_weather, sizeof(gs_weather), text, strlen(text));
-    }
-
-    // 解析时间(time)："2026-08-21T14:45" -> "20260821144500"
-    time = cJSON_GetObjectItem(now, "time");
-    if (time && time->valuestring) {
-        const char *src = time->valuestring;
-        int i, j;
-        for (i = 0, j = 0; src[i] && j < (int)sizeof(uptime) - 1; i++) {
-            if (src[i] >= '0' && src[i] <= '9') {
-                uptime[j++] = src[i];
-            }
-        }
-        while (j < 14 && j < (int)sizeof(uptime) - 1) {
-            uptime[j++] = '0';
-        }
-        uptime[j] = '\0';
-        memcpy_s(gs_byUptime, sizeof(gs_byUptime), uptime, strlen(uptime));
-    }
-
-    LOGI(LOG_MOD_ESP8266, "temp: %d C\n", gs_dwTemperature);
-    LOGI(LOG_MOD_ESP8266, "weather: %s\n", gs_weather);
-    LOGI(LOG_MOD_ESP8266, "uptime: %s\n", gs_byUptime);
-
-    if (gs_byUptime[0]) {
-        RTC_Set_From_Uptime(gs_byUptime);
+    if (weather_parse_json(pJson, WEATHER_SRC_WIFI) != 0) {
+        LOGI(LOG_MOD_ESP8266, "wifi: weather json parse fail\r\n");
+        goto end;
     }
 
     /* 天气数据有效：记录成功时间，并把下次调度推到刷新周期之后，
@@ -610,7 +930,6 @@ void ESP8266_cmd(char * cmd)
     gs_weather_ok_count++;
 end:
     os_free(pJson);
-    cJSON_Delete(root);
     return;
 }
 
@@ -663,6 +982,11 @@ static uint32_t weather_backoff(uint8_t retry_cnt)
 void ESP8266_WeatherPoll(void)
 {
     uint32_t now = os_time();
+
+    /* 有线天气健康时，完全跳过 WiFi 天气，避免旧数据覆盖 */
+    if (weather_eth_healthy()) {
+        return;
+    }
 
     if (gs_weather_busy) {
         return;  /* 上一次请求还在收尾，下一轮再试 */
@@ -732,13 +1056,17 @@ int ESP8266_RequestWeather(void) {
     int got_prompt = 0;
 
     /* Open-Meteo 纯 HTTP，timezone=Asia/Shanghai 让返回时间为本地时间 */
-    snprintf(http_request, sizeof(http_request),
-             "GET /v1/forecast?latitude=%s&longitude=%s&current_weather=true&timezone=Asia%%2FShanghai HTTP/1.1\r\n"
-             "Host: %s\r\n"
-             "User-Agent: STM32F407\r\n"
-             "Connection: close\r\n"
-             "\r\n",
-             WEATHER_LAT, WEATHER_LON, WEATHER_SERVER);
+    {
+        weather_loc_t loc;
+        weather_get_location(&loc);
+        snprintf(http_request, sizeof(http_request),
+                 "GET /v1/forecast?latitude=%s&longitude=%s&current_weather=true&timezone=Asia%%2FShanghai HTTP/1.1\r\n"
+                 "Host: %s\r\n"
+                 "User-Agent: STM32F407\r\n"
+                 "Connection: close\r\n"
+                 "\r\n",
+                 loc.lat, loc.lon, WEATHER_SERVER);
+    }
 
     dwLen = strlen(http_request);
     // 调试：打印生成的请求(信息量较大，归 INFO 级)
@@ -874,79 +1202,127 @@ static bool __ESP8266_Disable_MultipleId(void)
 {
     return ESP8266_Enable_MultipleId(DISABLE);
 }
+static uint32_t s_wifi_retry_ms;
+static uint8_t  s_wifi_retry_cnt;
+static uint32_t s_status_refresh_ms;
+
+static uint32_t wifi_retry_backoff(void)
+{
+    if (s_wifi_retry_cnt >= 3U) {
+        return 120000UL;
+    }
+    if (s_wifi_retry_cnt == 2U) {
+        return 60000UL;
+    }
+    return 30000UL;
+}
+
+static void wifi_apply_fail(const char *err)
+{
+    const char *msg = (err && err[0]) ? err : "wifi connect failed";
+    LOGE(LOG_MOD_ESP8266, "wifi fail: %s\r\n", msg);
+    ESP8266_WifiApplySet(WIFI_APPLY_FAIL, msg);
+    s_wifi_retry_ms = os_time() + wifi_retry_backoff();
+    if (s_wifi_retry_cnt < 255U) {
+        s_wifi_retry_cnt++;
+    }
+}
+
 void ESP8266_StaTcpClient_Unvarnish_ConfigTest(void)
 {
     uint8 byRet = 0;
+    esp8266_ip_cfg_t cfg;
+    char err[40] = {0};
+    int i;
 
     esp8266_mutex_ensure();
 
-    LOGI(LOG_MOD_ESP8266, "enable ESP8266 ......\r\n");
+    LOGI(LOG_MOD_ESP8266, "power-cycle ESP8266 ......\r\n");
+    macESP8266_CH_DISABLE();
+    os_sleep_ms(600);
     macESP8266_CH_ENABLE();
     ESP8266_USART_RxIrqCtrl(1);
-    LOGI(LOG_MOD_ESP8266, "wait ready after CH_PD\r\n");
-    os_sleep_ms(2000);
-    if (!ESP8266_Cmd("AT", "OK", NULL, 1000)) {
-        os_sleep_ms(1000);
-        (void)ESP8266_Cmd("AT", "OK", NULL, 1000);
+    os_sleep_ms(3000);
+    /* 先退出可能残留的透传模式，否则 AT/CWQAP 会被当成 TCP 数据 */
+    ESP8266_ExitUnvarnishSend();
+    if (!ESP8266_AtProbe()) {
+        LOGI(LOG_MOD_ESP8266, "AT no reply, reset module\r\n");
+        ESP8266_Rst();
+        os_sleep_ms(5000);
+        if (!ESP8266_AtProbe()) {
+            wifi_apply_fail("AT no response");
+            return;
+        }
     }
 
     LOGI(LOG_MOD_ESP8266, "leave AP\r\n");
     ESP8266_leave_AP();
     os_sleep_ms(1500);
-    if(!checkEsp8266DhcpStatus())
-    {
-        byRet = ESP8266_TimeoutHandler(__ESP8266_DHCP_CUR, 10);
-        if(!byRet)
-        {
-            LOGE(LOG_MOD_ESP8266, "ESP8266_DHCP_CUR timeout\r\n");
-            ESP8266_WifiApplySet(WIFI_APPLY_FAIL, "DHCP timeout");
+
+    /* 只读取一次模块里保存的 IP 配置，之后以网页下发的 RAM 配置为准 */
+    if (!ESP8266_IpConfigLoaded()) {
+        (void)ESP8266_LoadIpConfig();
+    }
+    ESP8266_GetIpConfig(&cfg);
+    if (!cfg.dhcp && (!cfg.ip[0] || !cfg.gw[0] || !cfg.mask[0])) {
+        /* 模块里没有有效静态配置：退回 DHCP，避免拿 0.0.0.0 去连 */
+        cfg.dhcp = 1;
+        ESP8266_SetIpConfigRaw(1, "", "", "", "");
+    }
+
+    /* 1) 先切 STA，再配 DHCP / 静态 IP，最后才连 AP */
+    byRet = checkEsp8266WorkMode();
+    if (1 != byRet) {
+        LOGI(LOG_MOD_ESP8266, "set workScene: STA ......\r\n");
+        byRet = ESP8266_TimeoutHandler(__ESP8266_Net_Mode_STA, 3);
+        if (!byRet) {
+            wifi_apply_fail("STA mode timeout");
             return;
         }
     }
 
-    byRet = checkEsp8266WorkMode();
-    if(1 != byRet)
-    {
-        LOGI(LOG_MOD_ESP8266, "set workScene: STA ......\r\n");
-        byRet = ESP8266_TimeoutHandler(__ESP8266_Net_Mode_STA, 10);
-        if(!byRet)
-        {
-            LOGE(LOG_MOD_ESP8266, "ESP8266_Net_Mode_Choose timeout\r\n");
-            ESP8266_WifiApplySet(WIFI_APPLY_FAIL, "STA mode timeout");
+    if (cfg.dhcp) {
+        for (i = 0; i < 3; i++) {
+            if (ESP8266_SetDhcp(true)) {
+                break;
+            }
+            os_sleep_ms(500);
+        }
+        if (i == 3) {
+            wifi_apply_fail("DHCP config failed");
+            return;
+        }
+    } else {
+        uint8_t dirty = ESP8266_TakeIpConfigDirty();
+        LOGI(LOG_MOD_ESP8266, "static ip %s gw %s mask %s\r\n",
+             cfg.ip, cfg.gw, cfg.mask);
+        if (!ESP8266_ApplyStaticIp(cfg.ip, cfg.gw, cfg.mask, cfg.dns, dirty != 0U)) {
+            wifi_apply_fail("static IP failed");
             return;
         }
     }
 
     LOGI(LOG_MOD_ESP8266, "connect WiFi:%s......\r\n", getEsp8266Ssid());
-    #if 0
-    /* 先扫描：+CWJAP:3 = 找不到 AP。busy 时扫描也能把射频拉起来 */
-    os_printf("ESP8266: AT+CWLAP (look for ssid)\r\n");
-    (void)ESP8266_Cmd("AT+CWLAP", "OK", NULL, 8000);
-    if (getEsp8266Ssid()[0] &&
-        strstr(strEsp8266_Fram_Record.Data_RX_BUF, getEsp8266Ssid()) == NULL) {
-        os_debug("ESP8266: ssid not in CWLAP, radio cannot see AP\r\n");
-    }
-    #endif
-    byRet = ESP8266_JoinAP_timeout(3);
-    if(!byRet)
-    {
-        LOGE(LOG_MOD_ESP8266, "ESP8266_JoinAP_timeout !\r\n");
-        ESP8266_WifiApplySet(WIFI_APPLY_FAIL, "join AP timeout");
+    if (!ESP8266_JoinAPEx(getEsp8266Ssid(), getEsp8266Psk(),
+                          cfg.dhcp ? true : false, err, sizeof(err))) {
+        wifi_apply_fail(err);
         return;
     }
-    ESP8266_WifiApplySet(WIFI_APPLY_OK, NULL);
 
-    byRet = ESP8266_TimeoutHandler(__ESP8266_Disable_MultipleId, 10);
-    if(!byRet)
-    {
+    ESP8266_WifiApplySet(WIFI_APPLY_OK, NULL);
+    s_wifi_retry_cnt = 0;
+    s_status_refresh_ms = os_time();
+    ESP8266_QueryStatus();
+
+    byRet = ESP8266_TimeoutHandler(__ESP8266_Disable_MultipleId, 3);
+    if (!byRet) {
         LOGE(LOG_MOD_ESP8266, "ESP8266_Enable_MultipleId timeout\r\n");
         return;
     }
 
     LOGI(LOG_MOD_ESP8266, "connect Server:%s ......\r\n", WEATHER_SERVER);
     byRet = ESP8266_linkServer_timeout(3);
-    if(!byRet)
-    {
+    if (!byRet) {
         LOGE(LOG_MOD_ESP8266, "ESP8266_linkServer_timeout !\r\n");
         return;
     }
@@ -957,15 +1333,31 @@ void ESP8266_StaTcpClient_Unvarnish_ConfigTest(void)
     gs_weather_sent_ms = 0;
     gs_weather_awaiting = 0;
     gs_weather_retry_cnt = 0;
-    return;
 }
 
+/* 自动重连 + 每分钟刷新 RSSI/IP/固件版本。
+ * 由 esp8266_recv 任务调用，不能放到 HTTP 线程（AT 查询会阻塞 lwIP）。 */
+void ESP8266_Housekeeping(void)
+{
+    uint32_t now = os_time();
 
-/**
-  * @brief  ESP8266 ����Ƿ���յ������ݣ�������Ӻ͵�������
-  * @param  ��
-  * @retval ��
-  */
+    if (ESP8266_WifiApplyState() == WIFI_APPLY_FAIL) {
+        if ((int32_t)(now - s_wifi_retry_ms) >= 0) {
+            LOGI(LOG_MOD_ESP8266, "wifi auto reconnect (retry %u)\r\n",
+                 (unsigned)s_wifi_retry_cnt);
+            ESP8266_RequestWifiReconfig();
+        }
+        return;
+    }
+
+    if (ESP8266_WifiApplyState() == WIFI_APPLY_OK &&
+        !gs_weather_awaiting &&
+        (uint32_t)(now - s_status_refresh_ms) >= 60000UL) {
+        s_status_refresh_ms = now;
+        ESP8266_QueryStatus();
+    }
+}
+
 void ESP8266_CheckRecvDataTest(void)
 {
   uint16_t i;

@@ -11,9 +11,11 @@ int hal_key_is_pressed(hal_key_id_t id)
 {
     switch (id) {
     case HAL_KEY_1:
-        return Key_Scan(KEY1_GPIO_PORT, KEY1_GPIO_PIN);
+        /* PA0：按下为高。调用方在定时拍里取样，这里只能读当前电平。 */
+        return GPIO_ReadInputDataBit(KEY1_GPIO_PORT, KEY1_GPIO_PIN) == Bit_SET;
     case HAL_KEY_2:
-        return Key_Scan(KEY2_GPIO_PORT, KEY2_GPIO_PIN);
+        /* PC13：按下为低，和 EXTI 下降沿一致。 */
+        return GPIO_ReadInputDataBit(KEY2_GPIO_PORT, KEY2_GPIO_PIN) == Bit_RESET;
     default:
         return 0;
     }

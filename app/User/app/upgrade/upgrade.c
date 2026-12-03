@@ -312,11 +312,15 @@ uint8_t ota_get_active_slot(void)
         return (flag.active_app == 1U) ? 1U : 0U;
     }
 
-    /* 首次升级：标志未写，用 PC 判断当前链接基址 */
+    /* 首次升级：标志未写，用 PC 判断当前链接基址。单槽镜像会盖过 APP2 起点，不能拿地址当槽号。 */
     pc = get_pc();
-    if (pc >= APP2_ADDRESS && pc < (APP2_ADDRESS + APP_FLASH_SIZE)) {
+#if APP_DUAL_SLOT
+    if (pc >= APP2_ADDRESS && pc < (APP2_ADDRESS + APP2_FLASH_SIZE)) {
         return 1U;
     }
+#else
+    (void)pc;
+#endif
     return 0U;
 }
 
@@ -334,18 +338,24 @@ int upgrade_write_fw_v2(uint8 *fw, uint32 len)
     CUSTOM_ASSERT(0 == len, return -1);
 
     /*
-     * 固件落到 SPI PART_APP1；bootloader fw_upgrade_v2() 用 target_app 作为
-     * SPI 分区号去读。
+     * 固件落到 SPI PART_APP。loader 用 target_app 作为 SPI 分区号去读。
+     * 分区开头 4KB 是管理头，正文不能超过剩下的容量。
      */
-    if (SPI_FLASH_WRITE_VERIFY(PART_APP1, 0, fw, len)) {
-        os_debug("upgrade_write_fw_v2: write PART_APP1 failed\r\n");
+    if (spi_flash_table[PART_APP].size <= PARTITION_HEADER_SIZE ||
+        len > spi_flash_table[PART_APP].size - PARTITION_HEADER_SIZE) {
+        os_debug("upgrade_write_fw_v2: len %lu exceeds SPI staging\r\n",
+                 (unsigned long)len);
+        return -1;
+    }
+    if (SPI_FLASH_WRITE_VERIFY(PART_APP, 0, fw, len)) {
+        os_debug("upgrade_write_fw_v2: write PART_APP failed\r\n");
         return -1;
     }
 
     memset(&stOtaFlag, 0, sizeof(stOtaFlag));
     stOtaFlag.len = len;
     stOtaFlag.crc32 = crc32_checksum(fw, len);
-    stOtaFlag.target_app = PART_APP1;
+    stOtaFlag.target_app = PART_APP;
 #if (OTA_MODE == DUAL_APP)
     cur_slot = ota_get_active_slot();
     stOtaFlag.active_app = cur_slot; /* boot 据此写 inactive bank */
@@ -363,13 +373,13 @@ int upgrade_write_fw_v2(uint8 *fw, uint32 len)
     }
 
     os_printf("OTA ready: len=%lu crc=0x%08lx spi=APP1(%u) active_slot=%u "
-              "next=APP%u size_used[app1]=%lu\r\n",
+              "next=APP%u size_used[app]=%lu\r\n",
               (unsigned long)stOtaFlag.len,
               (unsigned long)stOtaFlag.crc32,
-              (unsigned)PART_APP1,
+              (unsigned)PART_APP,
               (unsigned)stOtaFlag.active_app,
               (unsigned)((stOtaFlag.active_app == 1U) ? 1U : 2U),
-              (unsigned long)spi_flash_table[PART_APP1].size_used);
+              (unsigned long)spi_flash_table[PART_APP].size_used);
     return 0;
 }
 
@@ -383,7 +393,7 @@ int upgrade_commit_ota_flag(uint32 len, uint32 crc32)
     memset(&stOtaFlag, 0, sizeof(stOtaFlag));
     stOtaFlag.len = len;
     stOtaFlag.crc32 = crc32;
-    stOtaFlag.target_app = PART_APP1;
+    stOtaFlag.target_app = PART_APP;
 #if (OTA_MODE == DUAL_APP)
     cur_slot = ota_get_active_slot();
     stOtaFlag.active_app = cur_slot;
@@ -400,7 +410,7 @@ int upgrade_commit_ota_flag(uint32 len, uint32 crc32)
         return -1;
     }
 
-    spi_flash_table[PART_APP1].size_used = len;
+    spi_flash_table[PART_APP].size_used = len;
     os_printf("OTA stream commit: len=%lu crc=0x%08lx active_slot=%u\r\n",
               (unsigned long)len, (unsigned long)crc32,
               (unsigned)stOtaFlag.active_app);

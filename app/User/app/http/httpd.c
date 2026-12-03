@@ -98,6 +98,8 @@
 
 #include "lwip/altcp.h"
 #include "lwip/altcp_tcp.h"
+#include "log.h"
+#include "os_log.h"
 #if HTTPD_ENABLE_HTTPS
 #include "lwip/altcp_tls.h"
 #endif
@@ -432,7 +434,7 @@ http_kill_oldest_connection(u8_t ssi_required)
 }
 
 /**
- * @brief 关掉除 keep 外所有 HTTP 连接，释放各自 fs ReadBuffer（OTA 腾堆）
+ * @brief 关掉除 keep 外所有 HTTP 连接。升级擦写占着 Flash 锁，别的连接再读页面会把 tcpip 线程堵住。
  */
 void httpd_close_all_except(void *keep_http_state)
 {
@@ -549,7 +551,8 @@ http_state_eof(struct http_state *hs)
   }
 #if LWIP_HTTPD_DYNAMIC_FILE_READ
   if (hs->buf != NULL) {
-    mem_free(hs->buf);
+    /* 窗口在 FreeRTOS 堆上，不占 lwIP 那 16KB */
+    os_free(hs->buf);
     hs->buf = NULL;
   }
 #endif /* LWIP_HTTPD_DYNAMIC_FILE_READ */
@@ -1244,7 +1247,8 @@ http_check_eof(struct altcp_pcb *pcb, struct http_state *hs)
     }
 #endif /* HTTPD_MAX_WRITE_LEN */
     do {
-      hs->buf = (char *)mem_malloc((mem_size_t)count);
+      /* lwIP 堆只有 16KB，发送窗口放 FreeRTOS 堆。tcp_write 仍会拷进协议栈。 */
+      hs->buf = (char *)os_malloc((uint32_t)count);
       if (hs->buf != NULL) {
         hs->buf_len = count;
         break;
@@ -2878,6 +2882,7 @@ httpd_init(void)
   pcb = altcp_tcp_new_ip_type(IPADDR_TYPE_ANY);
   LWIP_ASSERT("httpd_init: tcp_new failed", pcb != NULL);
   httpd_init_pcb(pcb, HTTPD_SERVER_PORT);
+  log_event(LOG_TYPE_EVENT, LOG_MOD_HTTP, "web server init");
 }
 
 #if HTTPD_ENABLE_HTTPS
@@ -3007,10 +3012,13 @@ err_t httpd_post_begin(void *connection, const char *uri, const char *http_reque
     }
     memcpy(hs->url, uri, n);
   }
-  /* JSON 协议自动窗口；upload/upgrade 大包要限窗，并在此登记会话（比扫首行更稳） */
+  /* 协议 POST 用自动窗口；upload/upgrade 也走自动窗口并在首包登记会话 */
   if (uri && strstr(uri, XXX_PROTOCOL)) {
     if (http_uri_is_ota(uri)) {
-      *post_auto_wnd = 0;
+      /* 大包上传用 lwIP 自动窗口：手动窗口在 300KB+ 高速上传时会卡在
+       * 首窗（约 4 个 MSS）后才更新，客户端等到超时。TCP_WND 本身
+       * 已经限住了在途数据量，自动窗口足够安全。 */
+      *post_auto_wnd = 1;
       if (strstr(uri, "/upload")) {
         gs_hs[0] = hs;
         gs_hs[1] = NULL;
@@ -3061,7 +3069,6 @@ err_t httpd_post_receive_data(void *connection, struct pbuf *p)
 	}
 
   hs = (struct http_state *)connection;
-
 	/* ???? TCP_MSS?pbuf ? tot_len ???????????? */
 	byPostBuff = (char *)os_malloc(p->tot_len ? p->tot_len : 1);
 	if(NULL == byPostBuff)
@@ -3097,6 +3104,11 @@ err_t httpd_post_receive_data(void *connection, struct pbuf *p)
 #endif
     /* post protocol process */
     //printf("hs->http_method:%d \r\n", hs->http_method);
+    /* OTA 会话已被清空/失败：不要再把剩余上传体累积进 hs->pkt，
+     * 否则会和大块 OTA 缓冲抢内存，刷屏 pkt malloc err。 */
+    if (http_uri_is_ota(hs->url) && gs_hs[0] != hs && gs_hs[1] != hs) {
+        goto __EXIT;
+    }
     if(gs_hs[0] == hs)
     {
         web_upgrade(hs, byPostBuff, dwLen);
@@ -3143,6 +3155,14 @@ __EXIT:
 
     /* */
     pbuf_free(p);
+
+    /* POST 大包：每处理完一个 pbuf 就把窗口更新/ACK 立刻发出去。
+     * 否则客户端会把 TCP_WND（4*MSS）填满后停在零窗口等不到更新。 */
+    if (hs->pcb != NULL) {
+        altcp_output(hs->pcb);
+    }
+    /* 让 tcpip 线程喘口气，确保窗口更新 ACK 立刻发出去（大包上传否则会卡首窗） */
+    os_sleep_ms(1);
 
 
 //    /* ???????????lwip????? */

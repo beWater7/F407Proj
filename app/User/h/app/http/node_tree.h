@@ -9,7 +9,7 @@
 #define METHOD_PUT  (1u << 1)
 #define METHOD_POST (1u << 2)
 
-#define PROTOCOL_SEND_BUF_SIZE 1024
+#define PROTOCOL_SEND_BUF_SIZE (12U * 1024U)
 
 
 #define PTC_DEBUG   0

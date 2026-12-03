@@ -2,199 +2,203 @@
 <html lang="zh">
 <head>
   <meta charset="UTF-8">
-  <title>ldy的stm32F407</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="tailwindcss_3_4_17.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STM32F407</title>
+  <link rel="stylesheet" href="style.css?v=12">
   <script src="chart.js"></script>
   <script src="chartjs-plugin-datalabels.min.js"></script>
   <script src="moment.min.js"></script>
   <script src="chartjs-adapter-moment.min.js"></script>
   <script src="chartjs-plugin-streaming.min.js"></script>
 </head>
+<body>
+  <button id="menuBtn" class="menu-btn" type="button" aria-label="打开菜单">&#9776;</button>
+  <nav id="sidebar" class="sidebar">
+    <button class="nav-btn" type="button" data-page="home" aria-current="page" onclick="showPage('home')">概览</button>
+    <button class="nav-btn" type="button" data-page="wifi" onclick="showPage('wifi')">Wi-Fi</button>
+    <button class="nav-btn" type="button" data-page="term" onclick="showPage('term')">终端</button>
+    <button class="nav-btn" type="button" data-page="logs" onclick="showPage('logs')">日志</button>
+  </nav>
 
-<body class="bg-slate-900 text-slate-200 min-h-screen flex">
-  <!-- 汉堡菜单按钮 -->
-  <button id="menuBtn" class="fixed top-4 left-4 z-30 bg-slate-700 w-10 h-10 rounded-lg text-2xl">
-    &#9776;
-  </button>
+  <main class="stage">
+    <div id="home" class="page">
+      <h1 class="page-title">设备概览</h1>
+      <div class="status-bar overview-status">
+        <span id="weather">天气 --</span>
+        <span id="temperature">--°C</span>
+        <select id="weatherCitySelect" class="weather-city-select" onchange="setWeatherCity(this.value)" aria-label="天气地区">
+          <option value="自动">自动定位</option>
+        </select>
+        <span id="ipAddr">IP: --</span>
+        <span id="upTime">运行时间: --</span>
+        <span id="systemTime">系统时间: --</span>
+      </div>
+      <div class="grid">
+        <div class="cards">
+          <section class="card span-2 board-card">
+            <div class="board-head">
+              <div>
+                <h2>野火霸天虎 · STM32F407</h2>
+                <p class="hint">按住拖动旋转；点“自动旋转”后才会持续旋转</p>
+              </div>
+              <div class="board-actions">
+                <button id="boardSpinBtn" class="board-spin" type="button" onclick="toggleBoardSpin()" aria-pressed="false">自动旋转</button>
+                <span class="board-badge">LIVE</span>
+              </div>
+            </div>
+            <div class="board-stage">
+              <canvas id="boardCanvas" aria-label="野火霸天虎动态板卡"></canvas>
+            </div>
+          </section>
 
-  <!-- 侧边栏 -->
-  <!-- <div id="sidebar" class="w-48 bg-slate-800 flex flex-col transition-all duration-300"> -->
-  <div id="sidebar" class="w-48 bg-slate-800 fixed h-full flex flex-col z-20 pt-16 transform -translate-x-56 transition-transform duration-300">
-    <button class="p-4 text-left hover:bg-slate-700" onclick="showPage('home')">Home</button>
-    <button class="p-4 text-left hover:bg-slate-700" onclick="showPage('wifi')">Wifi</button>
-  </div>
+          <section class="card">
+            <h2>请求调试</h2>
+            <form id="apiRequestForm">
+              <div class="req-row">
+                <div class="seg" role="group" aria-label="请求方法">
+                  <button type="button" class="seg-btn active" data-method="GET" onclick="setRequestMethod('GET')">GET</button>
+                  <button type="button" class="seg-btn" data-method="POST" onclick="setRequestMethod('POST')">POST</button>
+                </div>
+                <input type="text" id="reqUrl" placeholder="/protocol/system/info" required>
+              </div>
+              <textarea id="reqData" rows="3" class="hidden" placeholder='POST JSON，例如 {"type":"all","offset":0,"limit":20}'></textarea>
+              <button class="btn" type="submit">发送</button>
+            </form>
+            <pre id="reqResponse" class="out"></pre>
+          </section>
 
-  <!-- 主内容区 -->
-  <div id="contentWrapper" class="transition-all ml-32">
-  <!-- 内层只保留一次 max-w-7xl mx-auto -->
-  <div class="max-w-7xl mx-auto p-6">
-  <!-- home右侧内容区 -->
-  <div id="home" class="page active">
-    <h1 class="text-3xl font-bold text-center text-blue-400 mb-6">STM32F407管理界面</h1>
-    <!-- 系统时间 -->
-    <!-- <div id="systemTime" class="text-right text-slate-400 mb-4"></div> -->
-    <!-- <div id="systemTime" class="flex justify-center text-slate-400 mb-4"></div> -->
-    <div class="flex justify-between items-center mb-4 p-4 bg-slate-900 rounded">
-      <!-- 左侧：天气和温度 -->
-      <div class="flex items-center gap-4 text-slate-400 min-w-0">
-        <div class="flex items-center gap-2">
-          <span id="weather" class="text-sm">☁️ 多云</span>
-          <span id="temperature" class="text-sm">--°C</span>
+          <section class="card">
+            <h2>升级</h2>
+            <div class="seg upgrade-mode" role="group" aria-label="升级类型">
+              <button type="button" class="seg-btn active" data-mode="device" onclick="setUpgradeMode('device')">设备固件</button>
+              <button type="button" class="seg-btn" data-mode="web" onclick="setUpgradeMode('web')">网页资源</button>
+            </div>
+            <p id="otaStatusHint" class="hint">正在读取当前槽位…</p>
+            <p id="upgradeModeHint" class="fine">上传 upg.bin / upg_web.bin；完成后设备自动重启。</p>
+            <form id="upgradeForm">
+              <input type="file" id="upgradeFile" accept=".bin,application/octet-stream" required>
+              <button id="upgradeBtn" class="btn amber" type="submit">升级设备</button>
+            </form>
+            <div id="upgradeProgressWrap" class="meter hidden"><i id="upgradeProgressBar"></i></div>
+            <p id="upgradeProgressText" class="fine"></p>
+            <pre id="upgradeResponse" class="out"></pre>
+          </section>
         </div>
-      </div>
-
-      <!-- 中间：系统运行时间 -->
-      <div id="upTime" class="text-slate-400 text-center flex-1">
-        <span class="text-sm">运行时间: </span>
-        <span id="upTimeValue" class="font-mono">00:00:00</span>
-      </div>
-
-      <!-- 右侧：系统当前时间 -->
-      <div id="systemTime" class="text-slate-400 text-right min-w-0">
-        <span id="systemTimeValue" class="font-mono text-sm">00:00:00</span>
-      </div>
-    </div>
-    <!-- 功能卡片区域 -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-
-    <!-- 左侧功能卡片：两列网格 -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-6 lg:col-span-2">
-
-      <!-- GET 请求 -->
-      <div class="bg-slate-800 p-4 rounded-xl shadow">
-        <h2 class="text-cyan-400 font-semibold mb-2">GET 请求</h2>
-        <form id="getRequestForm" class="space-y-2">
-          <input type="text" id="getUrl" class="w-full p-2 rounded bg-slate-700" placeholder="输入URL" required>
-          <button class="w-full py-1.5 rounded bg-gradient-to-r from-blue-500 to-cyan-500 font-bold hover:scale-105 transition">发送</button>
-        </form>
-        <pre id="getResponse" class="mt-2 bg-slate-900 p-2 rounded text-sm overflow-x-auto"></pre>
-      </div>
-
-      <!-- POST 请求 -->
-      <div class="bg-slate-800 p-4 rounded-xl shadow">
-        <h2 class="text-cyan-400 font-semibold mb-2">POST 请求</h2>
-        <form id="postRequestForm" class="space-y-2">
-          <input type="text" id="postUrl" class="w-full p-2 rounded bg-slate-700" placeholder="输入URL" required>
-          <textarea id="postData" rows="2" class="w-full p-2 rounded bg-slate-700" placeholder="JSON 数据" required></textarea>
-          <button class="w-full py-1.5 rounded bg-gradient-to-r from-blue-500 to-cyan-500 font-bold hover:scale-105 transition">发送</button>
-        </form>
-        <pre id="postResponse" class="mt-2 bg-slate-900 p-2 rounded text-sm overflow-x-auto"></pre>
-      </div>
-
-      <!-- 文件上传 -->
-      <div class="bg-slate-800 p-5 rounded-xl shadow">
-        <h2 class="text-cyan-400 mb-3 text-lg font-semibold">web升级</h2>
-        <form id="fileUploadForm" enctype="multipart/form-data" class="space-y-3">
-          <input type="file" id="fileInput" class="w-full text-slate-300" required>
-          <button id="fileUploadBtn" class="w-full py-2 rounded bg-gradient-to-r from-blue-500 to-cyan-500 font-bold hover:scale-105 transition">上传文件</button>
-        </form>
-        <div id="fileUploadProgressWrap" class="mt-3 hidden">
-          <div class="w-full h-2 bg-slate-700 rounded overflow-hidden">
-            <div id="fileUploadProgressBar" class="h-full bg-cyan-500 transition-all duration-150" style="width:0%"></div>
+        <section class="card">
+          <h2>CPU / 内存占用</h2>
+          <canvas id="cpuMemChart"></canvas>
+          <h3>最近 6 小时 CPU</h3>
+          <canvas id="cpuLineChart"></canvas>
+          <div class="task-monitor">
+            <h3>任务检测</h3>
+            <div class="task-cols">
+              <div class="task-col">
+                <h4>CPU 占用 Top</h4>
+                <div id="taskCpuList" class="task-list"><p class="hint">加载中…</p></div>
+              </div>
+              <div class="task-col mem">
+                <h4>内存占用 Top</h4>
+                <div id="taskMemList" class="task-list"><p class="hint">加载中…</p></div>
+              </div>
+            </div>
           </div>
-          <p id="fileUploadProgressText" class="text-xs text-slate-400 mt-1">0%</p>
-        </div>
-        <pre id="fileUploadResponse" class="mt-3 bg-slate-900 p-3 rounded text-sm overflow-x-auto"></pre>
+        </section>
       </div>
+    </div>
 
-      <!-- 数据导出 -->
-      <div class="bg-slate-800 p-5 rounded-xl shadow flex flex-col">
-        <h2 class="text-cyan-400 mb-3 text-lg font-semibold">导出日志</h2>
-        <button id="exportButton" class="mt-auto w-full py-2 rounded bg-gradient-to-r from-green-500 to-emerald-500 font-bold hover:scale-105 transition">导出数据</button>
-      </div>
-
-      <!-- 设备升级 -->
-      <div class="bg-slate-800 p-4 rounded-xl shadow sm:col-span-2">
-        <h2 class="text-cyan-400 font-semibold mb-2">设备升级</h2>
-        <p class="text-slate-400 text-xs mb-2">请上传 <code>upg.bin</code>（双槽：<code>python3 genUpgBin.py --fw1 app/build/app1.bin --fw2 app/build/app2.bin --web-dir web</code>）</p>
-        <p id="otaStatusHint" class="text-cyan-500/80 text-xs mb-2">读取升级状态…</p>
-        <form id="deviceUpgradeForm" enctype="multipart/form-data" class="space-y-2">
-          <input type="file" id="upgradeFile" accept=".bin,application/octet-stream" class="w-full text-slate-300" required>
-          <button id="upgradeBtn" class="w-full py-1.5 rounded bg-gradient-to-r from-orange-500 to-red-500 font-bold hover:scale-105 transition">升级设备</button>
-        </form>
-        <div id="upgradeProgressWrap" class="mt-2 hidden">
-          <div class="w-full h-2 bg-slate-700 rounded overflow-hidden">
-            <div id="upgradeProgressBar" class="h-full bg-orange-500 transition-all duration-150" style="width:0%"></div>
+    <div id="wifi" class="page hidden">
+      <h1 class="page-title">无线模块</h1>
+      <div class="wifi-layout">
+        <section class="card">
+          <img src="esp8266.jpg" alt="ESP8266 模块" class="module-photo">
+          <h2>ESP8266</h2>
+          <p class="hint">Wi-Fi 模块，用于把这块板接到无线网络。</p>
+        </section>
+        <section class="card">
+          <h2>连接状态</h2>
+          <div class="wifi-status">
+            <div><span>状态</span><strong id="wifiState">--</strong></div>
+            <div><span>SSID</span><strong id="wifiSsidNow">--</strong></div>
+            <div><span>信号</span><strong><span id="wifiRssi">--</span><span id="wifiBars" class="signal-bars"><i></i><i></i><i></i><i></i></span></strong></div>
+            <div><span>IP</span><strong id="wifiIp">--</strong></div>
+            <div><span>错误</span><strong id="wifiError">--</strong></div>
+            <div><span>固件</span><strong id="wifiAtVer">--</strong></div>
           </div>
-          <p id="upgradeProgressText" class="text-xs text-slate-400 mt-1">0%</p>
+          <h2>配置 Wi-Fi</h2>
+          <label for="ssid">SSID</label>
+          <input type="text" id="ssid" name="ssid" maxlength="32" placeholder="无线名称（2.4GHz）">
+          <label for="password">密码</label>
+          <div class="pw-row">
+            <input type="password" id="password" name="password" maxlength="63" placeholder="留空表示不修改">
+            <button type="button" id="pskToggle" class="eye" title="显示密码" aria-label="显示密码" aria-pressed="false" onclick="return toggleWifiPsk();">👁</button>
+          </div>
+          <label class="switch-row" for="wifiDhcp">
+            <input type="checkbox" id="wifiDhcp" checked onchange="toggleWifiStatic()">
+            <span>使用 DHCP（关闭后填静态 IP）</span>
+          </label>
+          <div id="wifiStaticFields" class="wifi-static hidden">
+            <input type="text" id="wifiStaticIp" placeholder="IP 地址，如 192.168.1.50">
+            <input type="text" id="wifiStaticGw" placeholder="网关，如 192.168.1.1">
+            <input type="text" id="wifiStaticMask" placeholder="掩码，如 255.255.255.0">
+            <input type="text" id="wifiStaticDns" placeholder="DNS，如 223.5.5.5">
+          </div>
+          <button id="saveBtn" class="btn" type="button">保存配置</button>
+          <p id="wifiSaveMsg" class="hint"></p>
+          <h2>附近热点</h2>
+          <button id="wifiScanBtn" class="btn" type="button">扫描</button>
+          <p id="wifiScanMsg" class="hint">点扫描看附近的无线网络，再点一条填入上面的 SSID。</p>
+          <ul id="wifiScanList" class="ap-list"></ul>
+        </section>
+      </div>
+    </div>
+
+    <div id="term" class="page hidden">
+      <h1 class="page-title">终端</h1>
+      <p class="hint">和串口是同一个命令行。点一下黑色区域再输入，回车执行，上键翻历史。</p>
+      <pre id="termScreen" class="term-screen" tabindex="0"></pre>
+    </div>
+
+    <div id="logs" class="page hidden">
+      <h1 class="page-title">设备日志</h1>
+      <section class="card">
+        <div class="log-toolbar">
+          <label class="hint" for="logTypeSelect">类别</label>
+          <select id="logTypeSelect" class="log-select" onchange="setLogType(this.value)">
+            <option value="all">全部</option>
+            <option value="event">事件</option>
+            <option value="operation">操作</option>
+            <option value="exception">异常</option>
+          </select>
+          <button class="btn green" type="button" onclick="loadLogs(0)">刷新</button>
+          <button class="btn log-danger" type="button" onclick="resetLogs()">清空</button>
+          <button id="exportButton" class="btn" type="button">导出</button>
+          <span class="log-grow"></span>
+          <span id="logStats" class="hint"></span>
         </div>
-        <pre id="upgradeResponse" class="mt-2 bg-slate-900 p-2 rounded text-sm overflow-x-auto"></pre>
-      </div>
-
+        <div class="log-table-wrap">
+          <table class="log-table">
+            <thead>
+              <tr><th>时间</th><th>类别</th><th>模块</th><th>内容</th></tr>
+            </thead>
+            <tbody id="logTableBody">
+              <tr><td colspan="4" class="hint">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="log-pager">
+          <button id="logPrev" class="btn log-nav" type="button" onclick="logPage(-1)">上一页</button>
+          <span id="logPageInfo" class="hint"></span>
+          <button id="logNext" class="btn log-nav" type="button" onclick="logPage(1)">下一页</button>
+        </div>
+      </section>
     </div>
+  </main>
 
-    <!-- 右侧 CPU/MEM 图表 -->
-    <div class="bg-slate-800 p-4 rounded-xl shadow">
-      <h2 class="text-cyan-400 font-semibold mb-2 text-center">CPU / 内存占用</h2>
-      <canvas id="cpuMemChart" class="w-full h-64"></canvas>
-
-      <!-- 最近24小时CPU折线图 -->
-      <h3 class="text-cyan-300 font-medium text-center mb-6">最近6小时CPU变化</h3>
-      <canvas id="cpuLineChart" class="w-full h-40 mt-6"></canvas>
-    </div>
-  </div>
-  </div> <!-- home page -->
-
-  <!-- page2 空白页，用于未来扩展 -->
-  <!-- home右侧内容区 -->
-  <div id="wifi" class="page hidden w-full">
-    <div class="max-w-7xl mx-auto p-6">
-    <h2 class="text-3xl font-bold text-center text-blue-400 mb-6">无线模块</h2>
-    <div class="flex items-stretch justify-center max-w-4xl mx-auto mt-8 space-x-8">
-      <!-- 左侧ESP8266模块图片 -->
-      <div class="flex-shrink-0 w-full max-w-sm bg-slate-700 rounded-2xl shadow-lg p-6">
-      <img src="esp8266.jpg" alt="ESP8266 模块"
-          class="w-48 h-32 object-cover rounded-2xl mx-auto shadow-md">
-      <h2 class="text-center text-lg font-semibold mt-4 text-white">ESP8266 模块</h2>
-      <p class="text-center text-gray-300 text-sm mt-1">
-        Wi-Fi 模块，常用于物联网和嵌入式通信。
-      </p>
-      </div>
-    </div>
-
-    <!-- 右侧SSID和密码输入框及保存按钮 -->
-    <div class="flex-grow w-full max-w-sm bg-slate-700 rounded-2xl shadow-lg p-6">
-    <h3 class="text-center text-lg font-semibold text-white mb-4">配置 Wi-Fi</h3>
-    <div class="space-y-4">
-      <!-- SSID输入框 -->
-      <div>
-      <label for="ssid" class="block text-white">SSID</label>
-      <input type="text" id="ssid" name="ssid" maxlength="32" placeholder="请输入 Wi-Fi 名称"
-            class="w-full p-2 mt-2 rounded-md text-gray-800" />
-      </div>
-      <!-- 密码输入框 -->
-      <div>
-      <label for="password" class="block text-white">密码</label>
-      <div class="flex mt-2 gap-2 items-stretch">
-        <input type="password" id="password" name="password" maxlength="63" placeholder="请输入密码"
-              class="min-w-0 flex-1 p-2 rounded-md text-gray-800" />
-        <button type="button" id="pskToggle" title="显示密码" aria-label="显示密码" aria-pressed="false"
-                onclick="return toggleWifiPsk();"
-                class="w-11 shrink-0 rounded-md bg-slate-500 hover:bg-slate-400 text-white text-lg leading-none">
-          👁
-        </button>
-      </div>
-      </div>
-      <!-- 保存按钮 -->
-      <div class="text-center mt-4">
-      <button id="saveBtn" class="w-full bg-blue-500 text-white py-2 rounded-md hover:bg-blue-600">
-        保存配置
-      </button>
-      </div>
-      <p id="wifiSaveMsg" class="text-center text-sm text-slate-300 mt-2"></p>
-    </div>
-    </div>
-
-    </div> <!-- wifi page -->
-  </div>  <!--contentWrapper-->
   <script>
     function toggleWifiPsk() {
       var el = document.getElementById('password');
       var btn = document.getElementById('pskToggle');
-      if (!el) {
-        return false;
-      }
+      if (!el) return false;
       var show = el.type === 'password';
       el.type = show ? 'text' : 'password';
       if (btn) {
@@ -205,43 +209,78 @@
       }
       return false;
     }
+    function setSignalBars(elId, rssi) {
+      var el = (typeof elId === 'string') ? document.getElementById(elId) : elId;
+      if (!el) return;
+      var bars = el.querySelectorAll('i');
+      var n = 0;
+      if (rssi <= -50) n = 4;
+      else if (rssi <= -65) n = 3;
+      else if (rssi <= -75) n = 2;
+      else if (rssi <= -85) n = 1;
+      for (var i = 0; i < bars.length; i++) {
+        bars[i].className = i < n ? 'on' : '';
+      }
+    }
+    function toggleWifiStatic() {
+      var dhcp = document.getElementById('wifiDhcp');
+      var box = document.getElementById('wifiStaticFields');
+      if (box) box.classList.toggle('hidden', !dhcp || dhcp.checked);
+    }
+    function updateWifiStatus(d) {
+      d = d || {};
+      var el = document.getElementById('wifiState');
+      if (el) el.textContent = d.state || '--';
+      el = document.getElementById('wifiSsidNow');
+      if (el) el.textContent = d.ssid || '--';
+      var rssi = (typeof d.rssi === 'number' && d.rssi < 0) ? d.rssi : null;
+      el = document.getElementById('wifiRssi');
+      if (el) el.textContent = (rssi == null) ? '--' : (rssi + ' dBm');
+      setSignalBars('wifiBars', rssi == null ? -999 : rssi);
+      el = document.getElementById('wifiIp');
+      if (el) el.textContent = d.ip || '--';
+      el = document.getElementById('wifiError');
+      if (el) el.textContent = d.error || '--';
+      el = document.getElementById('wifiAtVer');
+      if (el) el.textContent = d.at_version || '--';
+      var dhcpEl = document.getElementById('wifiDhcp');
+      if (dhcpEl && typeof d.dhcp === 'boolean') {
+        dhcpEl.checked = d.dhcp;
+        toggleWifiStatic();
+        if (!d.dhcp) {
+          var f = document.getElementById('wifiStaticIp');
+          if (f && d.ip) f.value = d.ip;
+          f = document.getElementById('wifiStaticGw');
+          if (f && d.gw) f.value = d.gw;
+          f = document.getElementById('wifiStaticMask');
+          if (f && d.mask) f.value = d.mask;
+        }
+      }
+    }
     function fillWifiForm(d) {
       d = d || {};
       var ssidEl = document.getElementById('ssid');
       var pskEl = document.getElementById('password');
       var msg = document.getElementById('wifiSaveMsg');
-      if (ssidEl) {
-        ssidEl.value = d.ssid || '';
-      }
-      if (pskEl) {
-        pskEl.value = (d.psk != null && d.psk !== '') ? d.psk : (d.password || '');
-      }
+      if (ssidEl) ssidEl.value = d.ssid || '';
+      /* 密码不回显：留空表示不修改 */
+      if (pskEl) pskEl.value = '';
+      updateWifiStatus(d);
       if (msg) {
-        if (d.ssid) {
-          msg.textContent = '当前: ' + (d.state || 'ok') + '  SSID=' + d.ssid +
-            (d.error ? (' ' + d.error) : '');
-        } else {
-          msg.textContent = '设备上还没有保存的 SSID（' + (d.state || '?') + '）';
-        }
+        msg.textContent = d.ssid
+          ? ('当前: ' + (d.state || '?') + '  SSID=' + d.ssid)
+          : '设备上还没有保存的 SSID';
       }
     }
     function loadWifiForm() {
       var msg = document.getElementById('wifiSaveMsg');
-      if (msg) {
-        msg.textContent = '读取配置中...';
-      }
+      if (msg) msg.textContent = '读取配置中...';
       fetch('/protocol/wifi/config', { cache: 'no-store' })
         .then(function (r) { return r.json(); })
-        .then(function (j) {
-          fillWifiForm((j && j.data) ? j.data : j);
-        })
-        .catch(function (e) {
-          if (msg) {
-            msg.textContent = '读取失败: ' + e;
-          }
-        });
+        .then(function (j) { fillWifiForm((j && j.data) ? j.data : j); })
+        .catch(function (e) { if (msg) msg.textContent = '读取失败: ' + e; });
     }
   </script>
-  <script src="main.js"></script>
+  <script src="main.js?v=12"></script>
 </body>
 </html>

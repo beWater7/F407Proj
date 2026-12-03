@@ -42,17 +42,8 @@ void EXTI1_IRQHandler(void)
 }
 #endif
 
-/**
-  * @brief  TIM2_IRQHandler
-  *         This function handles Timer2 Handler.
-  * @param  None
-  * @retval None
-  */
-void TIM2_IRQHandler(void)
-{
-  USB_OTG_BSP_TimerIRQ();
-}
-
+/* Delay now uses DWT (see usb_bsp.c); no TIM2 IRQ handler here,
+ * so this file does not steal TIM2 from other modules. */
 
 /**
   * @brief  OTG_FS_IRQHandler

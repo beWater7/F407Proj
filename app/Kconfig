@@ -38,13 +38,47 @@ config APP_CAN
 
 endmenu
 
+menu "Firmware slot"
+
+config APP_DUAL_SLOT
+	bool "Dual APP slots (A/B)"
+	default y
+	help
+	  Enabled: APP1 is 352KB (sectors 2-6), APP2 is 640KB
+	  (sectors 7-11). A failed upgrade still boots the previous image.
+	  Disabled: one slot, 992KB, linked at 0x08008000 and ending
+	  at the top of internal flash. The spare copy stays
+	  on SPI; power loss retries the copy from there.
+	  Leave this enabled unless the image no longer fits in 352KB.
+	  boot.bin is not inside upg.bin. After switching, flash boot
+	  once over SWD. Until then the fail-safe path can still jump
+	  to the old APP2 address.
+
+endmenu
+
+menu "Build"
+
+config APP_LTO
+	bool "Link-time optimization (LTO)"
+	default n
+	help
+	  Pass -flto when compiling and linking the application.
+	  The linker inlines across .c files and drops functions
+	  with no remaining caller. Boot and loader stay normal
+	  objects. Expect a full rebuild. Source-level single-step
+	  will not follow the original lines. Leave this off while
+	  debugging.
+
+endmenu
+
 menu "Optional networking apps"
 
 config APP_TELNET
 	bool "Telnet server"
-	default n
+	default y
 	help
-	  TCP telnet shell on port 23. Core USART shell stays on.
+	  TCP telnet shell on port 23. The board app turns this on
+	  by default. The USART shell stays either way.
 
 config APP_SNTP
 	bool "SNTP time sync"
@@ -64,13 +98,7 @@ config APP_FATFS
 	  Compile FatFs. Web/OTA use SPI flash partitions directly;
 	  enable only if you need filesystem APIs.
 
-config APP_USB_HOST
-	bool "USB Host (OTG_FS + MSC, mount U-disk as FatFs)"
-	default n
-	select APP_FATFS
-	help
-	  STM32 USB OTG FS in host mode with the STM32 USB Host
-	  Library (MSC class). Exposes the attached U-disk as a
-	  FatFs volume "2:" and auto-mounts it on enumeration.
-
 endmenu
+
+# USB Host (OTG_FS + MSC) 不在这里：它是独立固件，见 demos/usb/。
+# 产品 APP 不再链接 USB 栈，也不改 FatFs 的 diskio。
